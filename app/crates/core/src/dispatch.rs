@@ -2,8 +2,10 @@ use crate::{
     assistant::{AssistantModelDraft, AvailableModelsRequest},
     backup::{BackupRepository, FullBackup},
     chat::{ActionResult, ChatRepository, ChatRequest},
+    diary::DiaryUpsertInput,
     error::AppError,
     model::{Status, Task, WorkLog},
+    repository::DiaryRepository,
     service::AppService,
 };
 use serde::{de::DeserializeOwned, Deserialize};
@@ -79,6 +81,27 @@ struct UpdateLog {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiaryUpsertRequest {
+    user_id: String,
+    entry: DiaryUpsertInput,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiaryDateRequest {
+    user_id: String,
+    date: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiaryImportRequest {
+    user_id: String,
+    entries: Vec<DiaryUpsertInput>,
+}
+
+#[derive(Deserialize)]
 struct BackupRequest {
     backup: FullBackup,
 }
@@ -103,7 +126,7 @@ pub async fn dispatch<R>(
     payload: Value,
 ) -> Result<Value, AppError>
 where
-    R: ChatRepository + BackupRepository,
+    R: ChatRepository + BackupRepository + DiaryRepository,
 {
     match method {
         "user.list" => output(service.list_users()?),
@@ -161,6 +184,22 @@ where
         "task.deleteLog" => {
             let input = parse::<TaskId>(payload)?;
             output(service.delete_log(&input.user_id, &input.id)?)
+        }
+        "diary.list" => {
+            let input = parse::<UserId>(payload)?;
+            output(service.list_diaries(&input.user_id)?)
+        }
+        "diary.upsert" => {
+            let input = parse::<DiaryUpsertRequest>(payload)?;
+            output(service.upsert_diary(&input.user_id, input.entry)?)
+        }
+        "diary.delete" => {
+            let input = parse::<DiaryDateRequest>(payload)?;
+            output(service.delete_diary(&input.user_id, &input.date)?)
+        }
+        "diary.import" => {
+            let input = parse::<DiaryImportRequest>(payload)?;
+            output(service.import_diaries(&input.user_id, input.entries)?)
         }
         "backup.export" => output(service.export_backup()?),
         "backup.restore" => output(service.import_backup(parse::<BackupRequest>(payload)?.backup)?),
