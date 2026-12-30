@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { addDays, format, isBefore, startOfDay } from "date-fns";
 import { enUS, zhCN } from "date-fns/locale";
-import { LayoutDashboard, Columns3, ChartGantt, Plus, Search, CheckCircle2, ListTodo, TimerReset, X, Bell, NotebookText, Database, Server, RefreshCw, Languages, Moon, Sun, UsersRound, FolderKanban, Bot } from "lucide-react";
+import { LayoutDashboard, Columns3, ChartGantt, Plus, Search, CheckCircle2, ListTodo, TimerReset, X, Bell, NotebookText, Database, Server, RefreshCw, Languages, Moon, Sun, UsersRound, FolderKanban, Bot, NotebookPen } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import TaskDialog from "@/components/TaskDialog";
 import ProgressDialog from "@/components/ProgressDialog";
 import LogsView from "@/components/LogsView";
+import DiaryView from "@/components/DiaryView";
 import DataDialog from "@/components/DataDialog";
 import UserDialog from "@/components/UserDialog";
 import RecycleBinDialog from "@/components/RecycleBinDialog";
@@ -24,13 +25,14 @@ import { legacyLocalMigration } from "@/services/legacyLocal";
 import { useNotifications } from "@/services/notificationProvider";
 import "./App.css";
 
-type View = "focus" | "board" | "projects" | "gantt" | "logs";
+type View = "focus" | "board" | "projects" | "gantt" | "logs" | "diary";
 const navItems: { id: View; icon: typeof LayoutDashboard }[] = [
   { id: "focus", icon: LayoutDashboard },
   { id: "board", icon: Columns3 },
   { id: "projects", icon: FolderKanban },
   { id: "gantt", icon: ChartGantt },
   { id: "logs", icon: NotebookText },
+  { id: "diary", icon: NotebookPen },
 ];
 
 const queryKey = (method: string, payload: unknown = {}) => ["rpc", method, JSON.stringify(payload)];
@@ -259,13 +261,21 @@ export default function App() {
         <div className="completion-stat"><div><span>{t("overallProgress")}</span><b>{overallProgress(tasks)}%</b></div><div className="overview-progress"><i style={{ width: `${overallProgress(tasks)}%` }} /></div></div>
         {overdue > 0 && <span className="overdue-note">{t("overdueCount", { count: overdue })}</span>}
       </section>
-      <div className="content-toolbar"><div className="mobile-view-tabs">{navItems.map(({ id }) => <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}>{t(id === "focus" ? "today" : id)}</button>)}</div><div className="view-copy"><h2>{view === "focus" ? t("yourWorkspace") : view === "board" ? t("boardSubheading") : view === "logs" ? t("workJournal") : view === "projects" ? t("projectOverview") : t("projectTimeline")}</h2><span>{t("workItems", { count: filtered.length })}{search && ` · “${search}”`}</span></div><select value={project} onChange={(event) => setProject(event.target.value)} aria-label={t("projectFilter")}><option value="all">{t("allProjects")}</option>{projects.map((name) => <option value={name} key={name}>{name}</option>)}</select></div>
+      <div className="content-toolbar">
+        <div className="mobile-view-tabs">{navItems.map(({ id }) => <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}>{t(id === "focus" ? "today" : id)}</button>)}</div>
+        <div className="view-copy">
+          <h2>{view === "focus" ? t("yourWorkspace") : view === "board" ? t("boardSubheading") : view === "logs" ? t("workJournal") : view === "diary" ? t("diarySubheading") : view === "projects" ? t("projectOverview") : t("projectTimeline")}</h2>
+          {view !== "diary" && <span>{t("workItems", { count: filtered.length })}{search && ` · “${search}”`}</span>}
+        </div>
+        {view !== "diary" && <select value={project} onChange={(event) => setProject(event.target.value)} aria-label={t("projectFilter")}><option value="all">{t("allProjects")}</option>{projects.map((name) => <option value={name} key={name}>{name}</option>)}</select>}
+      </div>
       <div className="view-container">
         {view === "focus" && <FocusView tasks={filtered} onEdit={setEditing} onUpdate={setProgressTask} onBoard={() => setView("board")} onReorder={reorderTasks} />}
         {view === "board" && <BoardView tasks={filtered} allTasks={tasks} onEdit={setEditing} onUpdate={setProgressTask} onNew={openNew} onMove={moveTask} />}
         {view === "projects" && <ProjectsView tasks={filtered} onOpenProject={(name) => { setProject(name); setView("board"); }} />}
         {view === "gantt" && <GanttView tasks={filtered} onEdit={setEditing} onMove={moveTaskDates} />}
         {view === "logs" && <LogsView tasks={filtered} query={search} onEdit={setEditing} onBoard={() => setView("board")} onEditLog={(task, log) => setEditingLog({ task, log })} onDeleteLog={deleteLog} />}
+        {view === "diary" && <DiaryView key={activeUserId} userId={activeUserId} />}
       </div>
       <footer className="workspace-footer"><span>{t("footerSlogan")}</span></footer>
     </main>
