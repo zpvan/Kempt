@@ -1,6 +1,7 @@
 mod assistant;
 mod backup;
 mod chat;
+mod diary;
 mod repository;
 mod secrets;
 
