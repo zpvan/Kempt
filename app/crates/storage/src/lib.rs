@@ -220,11 +220,61 @@ mod tests {
             0
         );
         let backup_dir = dir.path().join("backups");
-        let backup_count = fs::read_dir(&backup_dir)
+        let backup_files: Vec<_> = fs::read_dir(&backup_dir)
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "db"))
-            .count();
-        assert!(backup_count >= 1, "expected a pre-migration SQLite backup");
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "db"))
+            .collect();
+        assert_eq!(
+            backup_files.len(),
+            1,
+            "expected exactly one pre-migration backup"
+        );
+
+        let backup_conn = rusqlite::Connection::open(&backup_files[0]).unwrap();
+        assert_eq!(
+            backup_conn
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            backup_conn
+                .query_row("SELECT title FROM work_tasks WHERE id = 't1'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+            "Keep me"
+        );
+        assert_eq!(
+            backup_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'diary_entries'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_schema_versions_without_backup() {
+        for bad_version in [99_i64, -1] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("kempt.db");
+            let db = Database::open(&path).unwrap();
+            db.migrate().unwrap();
+            db.conn()
+                .pragma_update(None, "user_version", bad_version)
+                .unwrap();
+
+            let error = db.migrate().unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("Unsupported database schema version"));
+            assert!(!dir.path().join("backups").exists());
+        }
     }
 }
