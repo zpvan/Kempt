@@ -3,6 +3,8 @@ export type { BackupPreferences } from "./generated/BackupPreferences";
 export type { BackupTask } from "./generated/BackupTask";
 export type { BackupUser } from "./generated/BackupUser";
 export type { ChecklistItem } from "./generated/ChecklistItem";
+export type { DiaryEntry } from "./generated/DiaryEntry";
+export type { DiaryImportSummary } from "./generated/DiaryImportSummary";
 export type { FullBackup } from "./generated/FullBackup";
 export type { Priority } from "./generated/Priority";
 export type { Status } from "./generated/Status";

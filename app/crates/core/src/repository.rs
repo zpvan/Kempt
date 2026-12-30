@@ -1,4 +1,5 @@
 use crate::{
+    diary::{DiaryEntry, DiaryImportSummary, DiaryUpsertInput},
     error::AppError,
     model::{Task, WorkLog},
 };
@@ -44,4 +45,22 @@ pub trait TaskRepository: Send + Sync + 'static {
     fn add_log(&self, user_id: &str, task: &Task, log: &WorkLog) -> Result<Vec<Task>, AppError>;
     fn update_log(&self, user_id: &str, log: &WorkLog) -> Result<Vec<Task>, AppError>;
     fn delete_log(&self, user_id: &str, id: &str) -> Result<Vec<Task>, AppError>;
+}
+
+pub trait DiaryRepository: Send + Sync + 'static {
+    fn list_diaries(&self, user_id: &str) -> Result<Vec<DiaryEntry>, AppError>;
+    fn upsert_diary(
+        &self,
+        user_id: &str,
+        date: &str,
+        content: &str,
+        now_ms: i64,
+    ) -> Result<Vec<DiaryEntry>, AppError>;
+    fn delete_diary(&self, user_id: &str, date: &str) -> Result<Vec<DiaryEntry>, AppError>;
+    fn import_diaries(
+        &self,
+        user_id: &str,
+        entries: &[DiaryUpsertInput],
+        now_ms: i64,
+    ) -> Result<DiaryImportSummary, AppError>;
 }

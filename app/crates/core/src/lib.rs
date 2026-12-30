@@ -3,6 +3,7 @@ pub mod assistant;
 pub mod backup;
 pub mod branding;
 pub mod chat;
+pub mod diary;
 pub mod dispatch;
 pub mod error;
 pub mod model;
