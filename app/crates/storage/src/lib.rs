@@ -47,29 +47,33 @@ impl Database {
     }
 
     pub fn migrate(&self) -> Result<(), AppError> {
-        let mut conn = self.conn();
-        let version: i64 = conn
+        let version: i64 = self
+            .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| AppError::Storage(e.to_string()))?;
-        if version == 0 {
-            if self.existed_before_open {
-                drop(conn);
-                self.backup_to()?;
-                conn = self.conn();
-            }
-            let tx = conn
-                .transaction()
-                .map_err(|e| AppError::Storage(e.to_string()))?;
-            tx.execute_batch(include_str!("../../../migrations/0001_init.sql"))
-                .map_err(|e| AppError::Storage(e.to_string()))?;
-            tx.pragma_update(None, "user_version", 1)
-                .map_err(|e| AppError::Storage(e.to_string()))?;
-            tx.commit().map_err(|e| AppError::Storage(e.to_string()))?;
-        } else if version != 1 {
+        if !(0..=2).contains(&version) {
             return Err(AppError::Storage(format!(
                 "Unsupported database schema version: {version}"
             )));
         }
+        if (version == 0 && self.existed_before_open) || version == 1 {
+            self.backup_to()?;
+        }
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        if version == 0 {
+            tx.execute_batch(include_str!("../../../migrations/0001_init.sql"))
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+        }
+        if version <= 1 {
+            tx.execute_batch(include_str!("../../../migrations/0002_diaries.sql"))
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+            tx.pragma_update(None, "user_version", 2)
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| AppError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -148,6 +152,7 @@ mod tests {
             "assistant_models",
             "assistant_messages",
             "assistant_actions",
+            "diary_entries",
         ] {
             let exists: i64 = second
                 .conn()
@@ -159,5 +164,67 @@ mod tests {
                 .unwrap();
             assert_eq!(exists, 1, "missing table {table}");
         }
+        assert_eq!(
+            second
+                .conn()
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_preserving_rows_and_creating_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kempt.db");
+        let first = Database::open(&path).unwrap();
+        {
+            let conn = first.conn();
+            conn.execute_batch(include_str!("../../../migrations/0001_init.sql"))
+                .unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO work_tasks (id, user_id, title, description, project, status, priority, start_date, due_date, progress, position, created_at, updated_at) VALUES ('t1', 'admin', 'Keep me', '', 'P', 'todo', 'medium', '2026-01-01', '2026-01-02', 0, 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        drop(first);
+
+        let second = Database::open(&path).unwrap();
+        second.migrate().unwrap();
+        second.migrate().unwrap();
+
+        assert_eq!(
+            second
+                .conn()
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            second
+                .conn()
+                .query_row("SELECT title FROM work_tasks WHERE id = 't1'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+            "Keep me"
+        );
+        assert_eq!(
+            second
+                .conn()
+                .query_row("SELECT COUNT(*) FROM diary_entries", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let backup_dir = dir.path().join("backups");
+        let backup_count = fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "db"))
+            .count();
+        assert!(backup_count >= 1, "expected a pre-migration SQLite backup");
     }
 }
