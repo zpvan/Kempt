@@ -4,6 +4,7 @@ export const taskDraftKey = (userId: string, taskId: string) => `kempt.draft.tas
 export const taskItemsDraftKey = (userId: string, taskId: string) => `kempt.draft.checklist.${userId}.${taskId}`;
 export const progressDraftKey = (userId: string, taskId: string) => `kempt.draft.progress.${userId}.${taskId}`;
 export const logDraftKey = (userId: string, logId: string) => `kempt.draft.log.${userId}.${logId}`;
+export const diaryDraftKey = (userId: string, date: string) => `kempt.draft.diary.${userId}.${date}`;
 
 export function useDraftState<T>(key: string, initial: T): [T, Dispatch<SetStateAction<T>>, boolean] {
   const [value, setValue] = useState<T>(() => {
