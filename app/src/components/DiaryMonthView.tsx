@@ -226,6 +226,7 @@ export default function DiaryMonthView({
               data-date={cellDate}
               className={className}
               aria-label={cellDate}
+              title={entry ? `${cellDate} · ${firstLineSummary(entry.content)}` : cellDate}
               aria-pressed={cellDate === selectedDate}
               onClick={() => onSelectDate(cellDate)}
             >
