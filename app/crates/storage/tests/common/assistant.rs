@@ -2,7 +2,7 @@
 
 use kempt_core::{
     assistant::{
-        AssistantModel, AssistantModelDraft, AvailableModel, AvailableModelsResult, Provider,
+        AssistantModel, AssistantModelDraft, AuthMethod, AvailableModel, AvailableModelsResult, Provider,
         ProviderCatalog,
     },
     chat::{AssistantAction, AssistantActionDraft, ChatContext, ChatRequest, ChatResult},
@@ -72,6 +72,7 @@ pub fn sample_model() -> AssistantModelDraft {
         name: "MiniMax".into(),
         base_url: "https://api.minimax.io".into(),
         model: "MiniMax-Text-01".into(),
+        auth_method: AuthMethod::ApiKey,
     }
 }
 
@@ -99,6 +100,7 @@ impl ProviderCatalog for MockProviderCatalog {
                 display_name: None,
             }],
             default_model_id: Some("MiniMax-Text-01".into()),
+            fallback: false,
         })
     }
 

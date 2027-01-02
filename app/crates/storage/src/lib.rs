@@ -52,12 +52,12 @@ impl Database {
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| AppError::Storage(e.to_string()))?;
-        if !(0..=2).contains(&version) {
+        if !(0..=3).contains(&version) {
             return Err(AppError::Storage(format!(
                 "Unsupported database schema version: {version}"
             )));
         }
-        if (version == 0 && self.existed_before_open) || version == 1 {
+        if (version == 0 && self.existed_before_open) || version == 1 || version == 2 {
             self.backup_to()?;
         }
         let mut conn = self.conn();
@@ -72,6 +72,12 @@ impl Database {
             tx.execute_batch(include_str!("../../../migrations/0002_diaries.sql"))
                 .map_err(|e| AppError::Storage(e.to_string()))?;
             tx.pragma_update(None, "user_version", 2)
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+        }
+        if version <= 2 {
+            tx.execute_batch(include_str!("../../../migrations/0003_assistant_auth_method.sql"))
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+            tx.pragma_update(None, "user_version", 3)
                 .map_err(|e| AppError::Storage(e.to_string()))?;
         }
         tx.commit().map_err(|e| AppError::Storage(e.to_string()))?;
@@ -113,6 +119,44 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_v2_to_v3_adds_auth_method_column_and_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kempt.db");
+        let first = Database::open(&path).unwrap();
+        {
+            let conn = first.conn();
+            let init_sql = include_str!("../../../migrations/0001_init.sql");
+            let diary_sql = include_str!("../../../migrations/0002_diaries.sql");
+            conn.execute_batch(init_sql).unwrap();
+            conn.execute_batch(diary_sql).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            let insert_sql = "INSERT INTO assistant_models (id, provider, name, base_url, model, secret_ref, is_default, created_at) VALUES ('m1', 'kimi', 'Kimi', 'https://api.moonshot.ai/v1', 'k2', '', 1, 1)";
+            conn.execute(insert_sql, []).unwrap();
+        }
+        drop(first);
+
+        let second = Database::open(&path).unwrap();
+        second.migrate().unwrap();
+        second.migrate().unwrap();
+
+        let version: i64 = {
+            let conn = second.conn();
+            conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(version, 3);
+
+        let mode: String = {
+            let conn = second.conn();
+            conn.query_row("SELECT auth_method FROM assistant_models WHERE id = 'm1'", [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(mode, "api_key");
+
+        let backup_dir = dir.path().join("backups");
+        let backups = fs::read_dir(&backup_dir).unwrap().count();
+        assert_eq!(backups, 1);
+    }
 
     #[test]
     fn migrates_twice_without_losing_data() {
@@ -170,7 +214,7 @@ mod tests {
                 .conn()
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            2
+            3
         );
     }
 
@@ -201,7 +245,7 @@ mod tests {
                 .conn()
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            2
+            3
         );
         assert_eq!(
             second

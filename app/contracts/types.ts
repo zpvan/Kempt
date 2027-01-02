@@ -1,4 +1,5 @@
 export type { AppUser } from "./generated/AppUser";
+export type { AuthMethod } from "./generated/AuthMethod";
 export type { BackupPreferences } from "./generated/BackupPreferences";
 export type { BackupTask } from "./generated/BackupTask";
 export type { BackupUser } from "./generated/BackupUser";

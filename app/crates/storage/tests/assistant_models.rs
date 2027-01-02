@@ -13,7 +13,7 @@ async fn model_listing_never_contains_api_key() {
         .unwrap();
     let json = serde_json::to_string(&fixture.service.list_models().unwrap()).unwrap();
     assert!(!json.contains("secret-value"));
-    assert!(!json.contains("apiKey"));
+    assert!(!json.contains("\"apiKey\":"));
     assert_eq!(
         fixture
             .secrets
@@ -54,4 +54,37 @@ async fn default_model_switch_and_delete_are_consistent() {
     assert_eq!(remaining.len(), 1);
     assert!(remaining[0].is_default);
     assert_eq!(first.len(), 1);
+}
+
+#[test]
+fn repository_persists_auth_method_roundtrip() {
+    use kempt_core::assistant::{AssistantModel, AssistantModelRecord, AssistantRepository, AuthMethod, Provider};
+
+    fn sample(id: &str, method: AuthMethod) -> AssistantModelRecord {
+        AssistantModelRecord {
+            model: AssistantModel {
+                id: id.to_string(),
+                provider: Provider::Kimi,
+                name: "Kimi".to_string(),
+                base_url: "https://api.kimi.com/coding/v1".to_string(),
+                model: "k3".to_string(),
+                is_default: true,
+                created_at: "2027-01-02T00:00:00+00:00".to_string(),
+                auth_method: method,
+            },
+            secret_ref: format!("secret-{id}"),
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = kempt_storage::Database::open(&dir.path().join("test.db")).unwrap();
+    db.migrate().unwrap();
+    let repo = kempt_storage::SqliteRepository::new(db);
+
+    repo.save_model_record(&sample("m-oauth", AuthMethod::OAuth)).unwrap();
+    repo.save_model_record(&sample("m-key", AuthMethod::ApiKey)).unwrap();
+
+    assert_eq!(repo.get_model_record("m-oauth").unwrap().model.auth_method, AuthMethod::OAuth);
+    assert_eq!(repo.get_model_record("m-key").unwrap().model.auth_method, AuthMethod::ApiKey);
+    assert_eq!(repo.list_models().unwrap().len(), 2);
 }

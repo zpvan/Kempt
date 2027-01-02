@@ -22,7 +22,7 @@ impl ChatRepository for SqliteRepository {
         }
         let conn = self.database().conn();
         conn.query_row(
-            "SELECT id, provider, name, base_url, model, secret_ref, is_default, created_at FROM assistant_models WHERE is_default = 1 ORDER BY created_at ASC LIMIT 1",
+            "SELECT id, provider, name, base_url, model, secret_ref, is_default, created_at, auth_method FROM assistant_models WHERE is_default = 1 ORDER BY created_at ASC LIMIT 1",
             [], row_to_model_record,
         ).optional().map_err(storage_error)?.ok_or_else(|| AppError::NotFound("No assistant model is configured".into()))
     }

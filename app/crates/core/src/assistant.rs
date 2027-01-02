@@ -13,6 +13,21 @@ pub enum Provider {
     MiniMax,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../contracts/generated/")]
+pub enum AuthMethod {
+    #[serde(rename = "oauth")]
+    OAuth,
+    #[serde(rename = "apiKey")]
+    ApiKey,
+}
+
+impl Default for AuthMethod {
+    fn default() -> Self {
+        Self::ApiKey
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(
@@ -27,6 +42,8 @@ pub struct AssistantModel {
     pub base_url: String,
     pub model: String,
     pub is_default: bool,
+    #[serde(default)]
+    pub auth_method: AuthMethod,
     pub created_at: String,
 }
 
@@ -43,6 +60,8 @@ pub struct AssistantModelDraft {
     pub name: String,
     pub base_url: String,
     pub model: String,
+    #[serde(default)]
+    pub auth_method: AuthMethod,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +92,8 @@ pub struct AvailableModel {
 pub struct AvailableModelsResult {
     pub models: Vec<AvailableModel>,
     pub default_model_id: Option<String>,
+    #[serde(default)]
+    pub fallback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -87,6 +108,12 @@ pub struct AvailableModelsRequest {
     pub provider: Provider,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub auth_method: Option<AuthMethod>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub oauth_session_id: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -142,6 +169,7 @@ impl<R: AssistantRepository> AppService<R> {
                 base_url: request.base_url.clone().unwrap_or_default(),
                 model: String::new(),
                 is_default: false,
+                auth_method: request.auth_method.unwrap_or_default(),
                 created_at: Utc::now().to_rfc3339(),
             }
         };
@@ -196,6 +224,7 @@ impl<R: AssistantRepository> AppService<R> {
             name: name.into(),
             base_url: draft.base_url,
             model: model_name.into(),
+            auth_method: if draft.provider == Provider::Kimi { draft.auth_method } else { AuthMethod::ApiKey },
             is_default: existing
                 .as_ref()
                 .map(|record| record.model.is_default)

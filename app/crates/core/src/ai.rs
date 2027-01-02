@@ -72,6 +72,7 @@ impl ProviderCatalog for ReqwestAiTransport {
         Ok(AvailableModelsResult {
             models,
             default_model_id,
+            fallback: false,
         })
     }
 
