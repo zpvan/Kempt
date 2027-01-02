@@ -116,7 +116,7 @@ describe("AssistantSettings Kimi auth", () => {
 
   it("polls device code login and saves OAuth model with session id", async () => {
     let pollCount = 0;
-    rpcMocks.handlers.set("assistant.kimi.oauth.start", () => ({
+    rpcMocks.handlers.set("assistant.oauth.start", () => ({
       sessionId: "sess-oauth-1",
       userCode: "ABCD-1234",
       verificationUri: "https://www.kimi.com/code/authorize_device",
@@ -124,7 +124,7 @@ describe("AssistantSettings Kimi auth", () => {
       expiresIn: 300,
       interval: 0,
     }));
-    rpcMocks.handlers.set("assistant.kimi.oauth.poll", () => {
+    rpcMocks.handlers.set("assistant.oauth.poll", () => {
       pollCount += 1;
       return { status: pollCount < 2 ? "pending" : "success", interval: 0 };
     });
@@ -137,7 +137,7 @@ describe("AssistantSettings Kimi auth", () => {
     await clickButton("kimi-oauth-start");
     await tick(30);
 
-    expect(container.textContent).toContain("已登录 Kimi");
+    expect(container.textContent).toContain("已登录");
     const modelInput = container.querySelector<HTMLInputElement>('[data-testid="model-id-input"]')!;
     expect(modelInput.value).toBe("kimi-for-coding");
 
@@ -156,7 +156,7 @@ describe("AssistantSettings Kimi auth", () => {
 
   it("stops polling when the form is closed", async () => {
     let pollCount = 0;
-    rpcMocks.handlers.set("assistant.kimi.oauth.start", () => ({
+    rpcMocks.handlers.set("assistant.oauth.start", () => ({
       sessionId: "sess-stop",
       userCode: "STOP-1",
       verificationUri: "https://www.kimi.com/code/authorize_device",
@@ -164,7 +164,7 @@ describe("AssistantSettings Kimi auth", () => {
       expiresIn: 300,
       interval: 0,
     }));
-    rpcMocks.handlers.set("assistant.kimi.oauth.poll", () => {
+    rpcMocks.handlers.set("assistant.oauth.poll", () => {
       pollCount += 1;
       return { status: "pending", interval: 0 };
     });
@@ -220,3 +220,84 @@ describe("AssistantSettings Kimi auth", () => {
   });
 });
 
+
+
+describe("AssistantSettings MiniMax auth", () => {
+  it("switches MiniMax between OAuth, global and API Key defaults", async () => {
+    await act(async () => {
+      root.render(<AssistantSettings models={[]} onDone={() => {}} />);
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".add-model-button")!.click();
+    });
+    const mmBtn = Array.from(container.querySelectorAll<HTMLButtonElement>(".segment-control.two button")).find((b) => b.textContent === "MiniMax")!;
+    await act(async () => { mmBtn.click(); });
+
+    const baseInput = () => container.querySelector<HTMLInputElement>('[data-testid="base-url-input"]')!;
+    expect(baseInput().value).toBe("https://api.minimaxi.com/anthropic");
+    expect(container.querySelector('[data-testid="api-key-input"]')).toBeNull();
+    expect(container.querySelector('[data-testid="kimi-oauth-start"]')!.textContent).toContain("使用 MiniMax 登录");
+
+    await clickButton("kimi-region-global");
+    expect(baseInput().value).toBe("https://api.minimax.io/anthropic");
+
+    await clickButton("kimi-auth-apiKey");
+    expect(baseInput().value).toBe("https://api.minimax.cn/v1");
+    expect(container.querySelector<HTMLInputElement>('[data-testid="api-key-input"]')!.type).toBe("password");
+
+    await clickButton("kimi-auth-oauth");
+    expect(baseInput().value).toBe("https://api.minimaxi.com/anthropic");
+    expect(container.querySelector('[data-testid="api-key-input"]')).toBeNull();
+    expect(container.querySelector("select")).toBeNull();
+    expect(container.querySelector("datalist")).toBeNull();
+  });
+
+  it("logs in with MiniMax OAuth and saves with authMethod and session id", async () => {
+    let pollCount = 0;
+    rpcMocks.handlers.set("assistant.oauth.start", () => ({
+      sessionId: "mm-sess-1",
+      userCode: "MM12-3456",
+      verificationUri: "https://platform.minimaxi.com/oauth-authorize?user_code=MM12-3456",
+      verificationUriComplete: "https://platform.minimaxi.com/oauth-authorize?user_code=MM12-3456",
+      expiresIn: 300,
+      interval: 0,
+    }));
+    rpcMocks.handlers.set("assistant.oauth.poll", () => {
+      pollCount += 1;
+      return { status: pollCount < 2 ? "pending" : "success", interval: 0 };
+    });
+    rpcMocks.handlers.set("assistant.models.available", (input) => {
+      const provider = (input as { provider: string }).provider;
+      if (provider === "minimax") return { models: [{ id: "MiniMax-M3" }], defaultModelId: "MiniMax-M3", fallback: false };
+      return { models: [{ id: "kimi-for-coding" }], defaultModelId: "kimi-for-coding" };
+    });
+
+    await act(async () => {
+      root.render(<AssistantSettings models={[]} onDone={() => {}} />);
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".add-model-button")!.click();
+    });
+    const mmBtn = Array.from(container.querySelectorAll<HTMLButtonElement>(".segment-control.two button")).find((b) => b.textContent === "MiniMax")!;
+    await act(async () => { mmBtn.click(); });
+    await clickButton("kimi-oauth-start");
+    await tick(30);
+
+    expect(container.textContent).toContain("已登录");
+    expect(container.querySelector<HTMLInputElement>('[data-testid="model-id-input"]')!.value).toBe("MiniMax-M3");
+    const startCall = rpcMocks.mutateCalls.find((c) => c.method === "assistant.oauth.start");
+    expect((startCall!.input as { provider: string }).provider).toBe("minimax");
+
+    await act(async () => {
+      container.querySelector("form.model-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await tick(10);
+    const saveCall = rpcMocks.mutateCalls.find((c) => c.method === "assistant.models.save");
+    const payload = saveCall!.input as Record<string, unknown>;
+    expect(payload.provider).toBe("minimax");
+    expect(payload.authMethod).toBe("oauth");
+    expect(payload.oauthSessionId).toBe("mm-sess-1");
+    expect(container.querySelector("select")).toBeNull();
+    expect(container.querySelector("datalist")).toBeNull();
+  });
+});

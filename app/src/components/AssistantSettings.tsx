@@ -13,10 +13,19 @@ type AvailableResult = { models: AvailableModel[]; defaultModelId?: string | nul
 type AvailableInput = { id?: string; provider: "kimi" | "minimax"; baseUrl: string; apiKey?: string; authMethod?: AuthMode; oauthSessionId?: string };
 type OAuthStartResult = { sessionId: string; userCode: string; verificationUri: string; verificationUriComplete: string; expiresIn: number; interval: number };
 type OAuthPollResult = { status: "pending" | "success" | "denied" | "expired"; interval: number };
-const defaultBaseUrl = (provider: "kimi" | "minimax", authMethod: AuthMode): string => {
-  if (provider === "minimax") return "https://api.minimax.cn/v1";
-  return authMethod === "oauth" ? "https://api.kimi.com/coding/v1" : "https://api.moonshot.cn/v1";
+const defaultBaseUrl = (provider: "kimi" | "minimax", authMethod: AuthMode, region: "cn" | "global" = "cn"): string => {
+  if (provider === "minimax") {
+    if (authMethod === "oauth") return region === "global" ? "https://api.minimax.io/anthropic" : "https://api.minimaxi.com/anthropic";
+    return region === "global" ? "https://api.minimax.io/v1" : "https://api.minimax.cn/v1";
+  }
+  if (authMethod === "oauth") return region === "global" ? "https://api.kimi.ai/coding/v1" : "https://api.kimi.com/coding/v1";
+  return region === "global" ? "https://api.moonshot.ai/v1" : "https://api.moonshot.cn/v1";
 };
+const isGlobalRegion = (provider: "kimi" | "minimax", baseUrl: string): boolean => {
+  if (provider === "kimi") return baseUrl.includes("kimi.ai") || baseUrl.includes("moonshot.ai");
+  try { return new URL(baseUrl).hostname.endsWith("minimax.io"); } catch { return false; }
+};
+
 const fresh = (): FormState => ({
   provider: "kimi",
   authMethod: "oauth",
@@ -51,8 +60,8 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
   const remove = useRpcMutation<{ id: string }, AssistantModelConfig[]>("assistant.models.delete");
   const setDefault = useRpcMutation<{ id: string }, AssistantModelConfig[]>("assistant.models.setDefault");
   const availableMutation = useRpcMutation<AvailableInput, AvailableResult>("assistant.models.available");
-  const oauthStart = useRpcMutation<{ baseUrl: string }, OAuthStartResult>("assistant.kimi.oauth.start");
-  const oauthPoll = useRpcMutation<{ sessionId: string }, OAuthPollResult>("assistant.kimi.oauth.poll");
+  const oauthStart = useRpcMutation<{ provider: "kimi" | "minimax"; baseUrl: string }, OAuthStartResult>("assistant.oauth.start");
+  const oauthPoll = useRpcMutation<{ sessionId: string }, OAuthPollResult>("assistant.oauth.poll");
 
   useEffect(() => () => { pollCancelRef.current = true; }, []);
 
@@ -77,7 +86,7 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
       const input: AvailableInput = { provider: current.provider, baseUrl: current.baseUrl };
       if (current.id) input.id = current.id;
       if (current.apiKey) input.apiKey = current.apiKey;
-      if (current.provider === "kimi") input.authMethod = current.authMethod;
+      input.authMethod = current.authMethod;
       const sid = sessionIdOverride ?? current.oauthSessionId;
       if (sid) input.oauthSessionId = sid;
       const result = await availableMutation.mutateAsync(input);
@@ -99,7 +108,7 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
     setForm({
       id: model.id,
       provider: model.provider,
-      authMethod: model.authMethod ?? (model.provider === "kimi" ? "oauth" : "apiKey"),
+      authMethod: model.authMethod ?? "oauth",
       name: model.name,
       baseUrl: model.baseUrl,
       model: model.model,
@@ -115,34 +124,31 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
     setError("");
     setForm({
       provider,
-      authMethod: provider === "kimi" ? "oauth" : "apiKey",
+      authMethod: "oauth",
       name: provider === "kimi" ? "Kimi" : "MiniMax",
-      baseUrl: defaultBaseUrl(provider, provider === "kimi" ? "oauth" : "apiKey"),
+      baseUrl: defaultBaseUrl(provider, "oauth", "cn"),
       model: "",
       apiKey: "",
     });
   };
 
   const changeAuthMethod = (authMethod: AuthMode) => {
-    if (!form || form.provider !== "kimi") return;
+    if (!form) return;
     pollCancelRef.current = true;
     setOauthSession(null);
     setOauthPhase("idle");
     setAvailable([]);
     setLoaded("");
     setError("");
-    setForm({ ...form, authMethod, baseUrl: defaultBaseUrl("kimi", authMethod), model: "", apiKey: "", oauthSessionId: undefined });
+    setForm({ ...form, authMethod, baseUrl: defaultBaseUrl(form.provider, authMethod, "cn"), model: "", apiKey: "", oauthSessionId: undefined });
   };
 
   const changeRegion = (region: "cn" | "global") => {
-    if (!form || form.provider !== "kimi") return;
+    if (!form) return;
     pollCancelRef.current = true;
     setOauthSession(null);
     setOauthPhase("idle");
-    let baseUrl = defaultBaseUrl("kimi", form.authMethod);
-    if (region === "global") {
-      baseUrl = form.authMethod === "oauth" ? "https://api.kimi.ai/coding/v1" : "https://api.moonshot.ai/v1";
-    }
+    const baseUrl = defaultBaseUrl(form.provider, form.authMethod, region);
     setForm({ ...form, baseUrl, oauthSessionId: undefined });
   };
 
@@ -154,16 +160,16 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
     setLoaded("");
     setOauthPhase("pending");
     try {
-      const session = await oauthStart.mutateAsync({ baseUrl: currentBaseUrl });
+      const session = await oauthStart.mutateAsync({ provider: form.provider, baseUrl: currentBaseUrl });
       setOauthSession(session);
       void openExternal(session.verificationUriComplete || session.verificationUri);
-      void runOAuthPolling(session.sessionId, session.interval, currentBaseUrl);
+      void runOAuthPolling(session.sessionId, session.interval, currentBaseUrl, form.provider);
     } catch (reason) {
       setOauthPhase("error");
       setError(reason instanceof Error ? reason.message : String(reason));
     }
   };
-  const runOAuthPolling = async (sessionId: string, initialInterval: number, baseUrl: string) => {
+  const runOAuthPolling = async (sessionId: string, initialInterval: number, baseUrl: string, provider: "kimi" | "minimax") => {
     let interval = initialInterval;
     while (!pollCancelRef.current) {
       await new Promise((resolve) => setTimeout(resolve, Math.max(0, interval) * 1000));
@@ -181,14 +187,14 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
       if (pollCancelRef.current) return;
       if (result.status === "success") {
         setOauthPhase("success");
-        setLoaded(t("kimiLoginDoneHint"));
+        setLoaded(t("oauthLoginDone"));
         setForm((latest) => (latest ? { ...latest, oauthSessionId: sessionId } : latest));
-        await loadModels({ ...fresh(), baseUrl, model: "", oauthSessionId: sessionId }, sessionId);
+        await loadModels({ ...fresh(), provider, authMethod: "oauth", baseUrl, model: "", oauthSessionId: sessionId }, sessionId);
         return;
       }
       if (result.status === "denied" || result.status === "expired") {
         setOauthPhase("error");
-        setError(t(result.status === "denied" ? "kimiLoginDeniedHint" : "kimiLoginExpiredHint"));
+        setError(t(result.status === "denied" ? "oauthDeniedHint" : "oauthExpiredHint"));
         return;
       }
       interval = result.interval || interval;
@@ -200,8 +206,8 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
     if (!form || !form.model.trim()) return;
     setError("");
     const existing = models.find((item) => item.id === form.id);
-    if (form.provider === "kimi" && form.authMethod === "oauth" && !form.oauthSessionId && existing?.authMethod !== "oauth") {
-      setError(t("kimiOAuthSignInRequired"));
+    if (form.authMethod === "oauth" && !form.oauthSessionId && existing?.authMethod !== "oauth") {
+      setError(t("oauthSignInRequired"));
       return;
     }
     const input: SaveModelInput = {
@@ -212,10 +218,8 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
     };
     if (form.id) input.id = form.id;
     if (form.apiKey) input.apiKey = form.apiKey;
-    if (form.provider === "kimi") {
-      input.authMethod = form.authMethod;
-      if (form.oauthSessionId) input.oauthSessionId = form.oauthSessionId;
-    }
+    input.authMethod = form.authMethod;
+    if (form.oauthSessionId) input.oauthSessionId = form.oauthSessionId;
     save.mutate(input, {
       onSuccess: (data) => { onSuccess(data); onDone(); },
       onError: (reason) => setError(reason.message),
@@ -227,7 +231,7 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
         <div>
           <span className={`model-provider ${model.provider}`}>{model.provider === "kimi" ? "Kimi" : "MiniMax"}</span>
           <b>{model.name}</b>
-          <small>{model.provider === "kimi" ? `${(model.authMethod ?? "oauth") === "oauth" ? t("kimiAuthOAuth") : "API Key"} · ` : ""}{model.model}</small>
+          <small>{`${(model.authMethod ?? "oauth") === "oauth" ? t("kimiAuthOAuth") : "API Key"} · `}{model.model}</small>
         </div>
         <div className="model-row-actions">
           {model.isDefault
@@ -255,50 +259,40 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
           <button type="button" key={provider} className={form.provider === provider ? "active" : ""} onClick={() => changeProvider(provider)}>{provider === "kimi" ? "Kimi" : "MiniMax"}</button>
         ))}</div>
       </label>
-      {form.provider === "kimi" ? <>
-        <label><span>{t("kimiAuthMethodLabel")}</span>
-          <div className="segment-control two">
-            <button type="button" data-testid="kimi-auth-oauth" className={form.authMethod === "oauth" ? "active" : ""} onClick={() => changeAuthMethod("oauth")}>{t("kimiAuthOAuth")}</button>
-            <button type="button" data-testid="kimi-auth-apiKey" className={form.authMethod === "apiKey" ? "active" : ""} onClick={() => changeAuthMethod("apiKey")}>API Key</button>
-          </div>
-        </label>
-        <p className="model-provider-note">{t(form.authMethod === "oauth" ? "kimiOAuthNote" : "kimiApiKeyNote")}</p>
-        <label><span>{t("kimiRegionLabel")}</span>
-          <div className="segment-control two">
-            <button type="button" data-testid="kimi-region-cn" className={form.baseUrl.includes("kimi.ai") || form.baseUrl.includes("moonshot.ai") ? "" : "active"} onClick={() => changeRegion("cn")}>{t("kimiRegionMainland")}</button>
-            <button type="button" data-testid="kimi-region-global" className={form.baseUrl.includes("kimi.ai") || form.baseUrl.includes("moonshot.ai") ? "active" : ""} onClick={() => changeRegion("global")}>{t("kimiRegionGlobal")}</button>
-          </div>
-        </label>
-        <label><span>{t("baseUrl")}</span>
-          <input data-testid="base-url-input" required type="url" value={form.baseUrl} onChange={(event) => setForm({ ...form, baseUrl: event.target.value })} />
-        </label>
-        {form.authMethod === "oauth" ? <div className="kimi-oauth-box">
+      <label><span>{t("kimiAuthMethodLabel")}</span>
+        <div className="segment-control two">
+          <button type="button" data-testid="kimi-auth-oauth" className={form.authMethod === "oauth" ? "active" : ""} onClick={() => changeAuthMethod("oauth")}>{t("kimiAuthOAuth")}</button>
+          <button type="button" data-testid="kimi-auth-apiKey" className={form.authMethod === "apiKey" ? "active" : ""} onClick={() => changeAuthMethod("apiKey")}>API Key</button>
+        </div>
+      </label>
+      <p className="model-provider-note">{t(form.authMethod === "oauth" ? (form.provider === "kimi" ? "kimiOAuthNote" : "minimaxOAuthNote") : (form.provider === "kimi" ? "kimiApiKeyNote" : "minimaxKeyRequired"))}</p>
+      <label><span>{t("kimiRegionLabel")}</span>
+        <div className="segment-control two">
+          <button type="button" data-testid="kimi-region-cn" className={isGlobalRegion(form.provider, form.baseUrl) ? "" : "active"} onClick={() => changeRegion("cn")}>{t("kimiRegionMainland")}</button>
+          <button type="button" data-testid="kimi-region-global" className={isGlobalRegion(form.provider, form.baseUrl) ? "active" : ""} onClick={() => changeRegion("global")}>{t("kimiRegionGlobal")}</button>
+        </div>
+      </label>
+      <label><span>{t("baseUrl")}</span>
+        <input data-testid="base-url-input" required type="url" value={form.baseUrl} onChange={(event) => setForm({ ...form, baseUrl: event.target.value })} />
+      </label>
+      {form.authMethod === "oauth" ? <div className="kimi-oauth-box">
+        <div className="kimi-oauth-actions">
+          <button type="button" data-testid="kimi-oauth-start" className="button secondary" disabled={oauthPhase === "pending"} onClick={() => void startOAuthLogin()}>
+            {oauthPhase === "pending" ? t("oauthStarting") : oauthPhase === "success" ? t("oauthRetryLogin") : (form.provider === "kimi" ? t("signInKimi") : t("signInMiniMax"))}
+          </button>
+          {oauthPhase === "success" && <span className="security-message" role="status">{t("oauthSignedIn")}</span>}
+        </div>
+        {oauthSession && oauthPhase === "pending" && <>
+          <p className="model-provider-note">{t("oauthPendingHint", { code: oauthSession.userCode })}</p>
+          <code data-testid="kimi-oauth-code" className="kimi-oauth-code">{oauthSession.userCode}</code>
           <div className="kimi-oauth-actions">
-            <button type="button" data-testid="kimi-oauth-start" className="button secondary" disabled={oauthPhase === "pending"} onClick={() => void startOAuthLogin()}>
-              {oauthPhase === "pending" ? t("kimiOAuthStarting") : oauthPhase === "success" ? t("kimiRetryLogin") : t("signInKimi")}
-            </button>
-            {oauthPhase === "success" && <span className="security-message" role="status">{t("kimiSignedIn")}</span>}
+            <button type="button" className="button secondary" onClick={() => void openExternal(oauthSession.verificationUriComplete || oauthSession.verificationUri)}>{t("kimiAuthOpenPage")}</button>
+            <button type="button" className="button secondary" onClick={() => { void navigator.clipboard?.writeText(oauthSession.verificationUriComplete || oauthSession.verificationUri); setCopied(true); }}>{copied ? t("kimiCopied") : t("kimiCopyLink")}</button>
           </div>
-          {oauthSession && oauthPhase === "pending" && <>
-            <p className="model-provider-note">{t("kimiLoginPendingHint", { code: oauthSession.userCode })}</p>
-            <code data-testid="kimi-oauth-code" className="kimi-oauth-code">{oauthSession.userCode}</code>
-            <div className="kimi-oauth-actions">
-              <button type="button" className="button secondary" onClick={() => void openExternal(oauthSession.verificationUriComplete || oauthSession.verificationUri)}>{t("kimiAuthOpenPage")}</button>
-              <button type="button" className="button secondary" onClick={() => { void navigator.clipboard?.writeText(oauthSession.verificationUriComplete || oauthSession.verificationUri); setCopied(true); }}>{copied ? t("kimiCopied") : t("kimiCopyLink")}</button>
-            </div>
-          </>}
-        </div> : <label><span>{t("apiKey")}</span>
-          <input data-testid="api-key-input" type="password" required={!form.id} value={form.apiKey} onChange={(event) => setForm({ ...form, apiKey: event.target.value })} placeholder={form.id ? t("optionalApiKey") : t("apiKeyPlaceholder")} autoComplete="off" />
-        </label>}
-      </> : <>
-        <p className="model-provider-note">{t("minimaxKeyRequired")}</p>
-        <label><span>{t("baseUrl")}</span>
-          <input data-testid="base-url-input" required type="url" value={form.baseUrl} onChange={(event) => setForm({ ...form, baseUrl: event.target.value })} />
-        </label>
-        <label><span>{t("apiKey")}</span>
-          <input data-testid="api-key-input" type="password" required={!form.id} value={form.apiKey} onChange={(event) => setForm({ ...form, apiKey: event.target.value })} placeholder={form.id ? t("optionalApiKey") : t("apiKeyPlaceholder")} autoComplete="off" />
-        </label>
-      </>}
+        </>}
+      </div> : <label><span>{t("apiKey")}</span>
+        <input data-testid="api-key-input" type="password" required={!form.id} value={form.apiKey} onChange={(event) => setForm({ ...form, apiKey: event.target.value })} placeholder={form.id ? t("optionalApiKey") : t("apiKeyPlaceholder")} autoComplete="off" />
+      </label>}
       <label><span>{t("modelName")}</span>
         <input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder={`${form.provider === "kimi" ? "Kimi" : "MiniMax"} ${form.model}`} maxLength={100} />
       </label>
