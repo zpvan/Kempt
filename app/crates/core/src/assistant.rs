@@ -184,10 +184,7 @@ impl<R: AssistantRepository> AppService<R> {
         if let Some(method) = request.auth_method {
             config.auth_method = method;
         }
-        if config.provider != Provider::Kimi {
-            config.auth_method = AuthMethod::ApiKey;
-        }
-        validate_provider_url(config.provider, &config.base_url)?;
+        validate_provider_url(config.provider, config.auth_method, &config.base_url)?;
         let api_key = self
             .resolve_credential(
                 config.provider,
@@ -213,12 +210,8 @@ impl<R: AssistantRepository> AppService<R> {
         if name.is_empty() || name.len() > 100 || model_name.is_empty() || model_name.len() > 200 {
             return Err(AppError::Validation("Invalid model name or model ID".into()));
         }
-        let auth_method = if draft.provider == Provider::Kimi {
-            draft.auth_method
-        } else {
-            AuthMethod::ApiKey
-        };
-        validate_provider_url(draft.provider, &draft.base_url)?;
+        let auth_method = draft.auth_method;
+        validate_provider_url(draft.provider, auth_method, &draft.base_url)?;
         if let Some(key) = api_key.as_deref() {
             if key.trim().len() < 10 || key.trim().len() > 500 {
                 return Err(AppError::Validation("Invalid API key length".into()));
@@ -239,7 +232,7 @@ impl<R: AssistantRepository> AppService<R> {
             .map(|record| record.secret_ref.clone())
             .filter(|reference| !reference.is_empty())
             .unwrap_or_else(|| format!("assistant-model/{}", Uuid::new_v4()));
-        let model = AssistantModel {
+        let mut model = AssistantModel {
             id,
             provider: draft.provider,
             name: name.into(),
@@ -276,8 +269,25 @@ impl<R: AssistantRepository> AppService<R> {
             self.secrets()?.set(&secret_ref, &key)?;
         } else {
             let token = self
-                .resolve_oauth_token(oauth_session_id.as_deref(), existing.as_ref())
+                .resolve_oauth_token(draft.provider, oauth_session_id.as_deref(), existing.as_ref())
                 .await?;
+            if draft.provider == Provider::MiniMax {
+                let trimmed_default = model.base_url.trim().trim_end_matches('/');
+                let is_default_endpoint = matches!(
+                    trimmed_default,
+                    "https://api.minimaxi.com/anthropic" | "https://api.minimax.io/anthropic"
+                );
+                if is_default_endpoint {
+                    if let Some(resource_url) = token
+                        .resource_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        model.base_url = resource_url.trim_end_matches('/').to_string();
+                    }
+                }
+            }
             self.check_model_available(&model, &token.access_token, false)
                 .await?;
             let encoded =
@@ -337,9 +347,9 @@ impl<R: AssistantRepository> AppService<R> {
         supplied_key: Option<&str>,
         oauth_session_id: Option<&str>,
     ) -> Result<Option<String>, AppError> {
-        if provider == Provider::Kimi && auth_method == AuthMethod::OAuth {
+        if auth_method == AuthMethod::OAuth {
             return self
-                .resolve_oauth_token(oauth_session_id, existing)
+                .resolve_oauth_token(provider, oauth_session_id, existing)
                 .await
                 .map(|token| Some(token.access_token));
         }
@@ -347,8 +357,7 @@ impl<R: AssistantRepository> AppService<R> {
             return Ok(Some(key.to_string()));
         }
         if let Some(record) = existing {
-            let secret_is_api_key = provider != Provider::Kimi
-                || record.model.auth_method == AuthMethod::ApiKey;
+            let secret_is_api_key = record.model.auth_method == AuthMethod::ApiKey;
             if !record.secret_ref.is_empty() && secret_is_api_key {
                 return self.secrets()?.get(&record.secret_ref).map(Some).map_err(|_| {
                     AppError::SecretStore(
@@ -373,7 +382,11 @@ impl<R: AssistantRepository> AppService<R> {
     }
 }
 
-fn validate_provider_url(provider: Provider, value: &str) -> Result<(), AppError> {
+fn validate_provider_url(
+    provider: Provider,
+    auth_method: AuthMethod,
+    value: &str,
+) -> Result<(), AppError> {
     let url = Url::parse(value).map_err(|_| AppError::Validation("Invalid provider URL".into()))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(AppError::Validation(
@@ -384,24 +397,23 @@ fn validate_provider_url(provider: Provider, value: &str) -> Result<(), AppError
         .host_str()
         .ok_or_else(|| AppError::Validation("Provider URL has no host".into()))?;
     let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
-    match provider {
-        Provider::MiniMax if url.scheme() == "https" => {
-            if matches!(
-                host,
-                "api.minimax.cn" | "api.minimax.io" | "api.minimaxi.com"
-            ) {
-                Ok(())
-            } else {
-                Err(AppError::Validation(
-                    "MiniMax provider host is not allowed".into(),
-                ))
-            }
-        }
-        Provider::MiniMax if cfg!(debug_assertions) && url.scheme() == "http" && loopback => Ok(()),
-        Provider::Kimi if url.scheme() == "https" => Ok(()),
-        Provider::Kimi if cfg!(debug_assertions) && url.scheme() == "http" && loopback => Ok(()),
-        _ => Err(AppError::Validation(
+    let https_ok = url.scheme() == "https";
+    let loopback_ok = cfg!(debug_assertions) && url.scheme() == "http" && loopback;
+    if !https_ok && !loopback_ok {
+        return Err(AppError::Validation(
             "Provider URL scheme is not allowed".into(),
-        )),
+        ));
     }
+    if provider == Provider::MiniMax && auth_method == AuthMethod::ApiKey {
+        if matches!(
+            host,
+            "api.minimax.cn" | "api.minimax.io" | "api.minimaxi.com"
+        ) {
+            return Ok(());
+        }
+        return Err(AppError::Validation(
+            "MiniMax provider host is not allowed".into(),
+        ));
+    }
+    Ok(())
 }

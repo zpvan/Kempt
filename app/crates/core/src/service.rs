@@ -3,14 +3,15 @@ use crate::{
     model::{Status, Task, WorkLog},
     repository::{AppUser, CreateUserResult, TaskRepository},
 };
-use crate::oauth::{KimiOAuthClient, PendingOAuthSession};
+use crate::oauth::{OAuthClient, PendingOAuthSession};
 use std::sync::Arc;
 
 pub struct AppService<R> {
     pub(crate) repository: Arc<R>,
     pub(crate) secrets: Option<Arc<dyn crate::secrets::SecretStore>>,
     pub(crate) catalog: Option<Arc<dyn crate::assistant::ProviderCatalog>>,
-    pub(crate) oauth_client: Arc<dyn KimiOAuthClient>,
+    pub(crate) kimi_oauth_client: Arc<dyn OAuthClient>,
+    pub(crate) minimax_oauth_client: Arc<dyn OAuthClient>,
     pub(crate) oauth_sessions: std::sync::Mutex<std::collections::HashMap<String, PendingOAuthSession>>,
 }
 
@@ -20,7 +21,8 @@ impl<R: TaskRepository> AppService<R> {
             repository: Arc::new(repository),
             secrets: None,
             catalog: None,
-            oauth_client: Arc::new(crate::oauth::ReqwestKimiOAuthClient::new()),
+            kimi_oauth_client: Arc::new(crate::oauth::ReqwestKimiOAuthClient::new()),
+            minimax_oauth_client: Arc::new(crate::oauth::ReqwestMiniMaxOAuthClient::new()),
             oauth_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -34,17 +36,36 @@ impl<R: TaskRepository> AppService<R> {
             repository: Arc::new(repository),
             secrets: Some(secrets),
             catalog: Some(catalog),
-            oauth_client: Arc::new(crate::oauth::ReqwestKimiOAuthClient::new()),
+            kimi_oauth_client: Arc::new(crate::oauth::ReqwestKimiOAuthClient::new()),
+            minimax_oauth_client: Arc::new(crate::oauth::ReqwestMiniMaxOAuthClient::new()),
             oauth_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
     pub fn with_kimi_oauth_client(
         mut self,
-        client: Arc<dyn crate::oauth::KimiOAuthClient>,
+        client: Arc<dyn crate::oauth::OAuthClient>,
     ) -> Self {
-        self.oauth_client = client;
+        self.kimi_oauth_client = client;
         self
+    }
+
+    pub fn with_minimax_oauth_client(
+        mut self,
+        client: Arc<dyn crate::oauth::OAuthClient>,
+    ) -> Self {
+        self.minimax_oauth_client = client;
+        self
+    }
+
+    pub(crate) fn oauth_client_for(
+        &self,
+        provider: crate::assistant::Provider,
+    ) -> Arc<dyn crate::oauth::OAuthClient> {
+        match provider {
+            crate::assistant::Provider::Kimi => self.kimi_oauth_client.clone(),
+            crate::assistant::Provider::MiniMax => self.minimax_oauth_client.clone(),
+        }
     }
 
     pub fn list_users(&self) -> Result<Vec<AppUser>, AppError> {

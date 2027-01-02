@@ -7,7 +7,7 @@ use kempt_core::{
     },
     chat::{AssistantAction, AssistantActionDraft, ChatContext, ChatRequest, ChatResult},
     error::AppError,
-    oauth::{DeviceAuthorization, DeviceTokenPoll, KimiOAuthClient, OAuthTokens},
+    oauth::{DeviceTokenPoll, FlowGrant, OAuthClient, OAuthTokens, StartedFlow},
     secrets::MemorySecretStore,
     service::AppService,
 };
@@ -23,7 +23,8 @@ pub struct AssistantFixture {
     pub service: AppService<SqliteRepository>,
     pub secrets: Arc<MemorySecretStore>,
     pub provider: Arc<MockProviderCatalog>,
-    pub oauth: Arc<MockKimiOAuthClient>,
+    pub oauth: Arc<MockOAuthClient>,
+    pub minimax_oauth: Arc<MockOAuthClient>,
 }
 
 impl AssistantFixture {
@@ -35,13 +36,15 @@ impl AssistantFixture {
         let secrets = Arc::new(MemorySecretStore::default());
         let provider = Arc::new(MockProviderCatalog::default());
         provider.set_model_ids(&["MiniMax-Text-01"]);
-        let oauth = Arc::new(MockKimiOAuthClient::default());
+        let oauth = Arc::new(MockOAuthClient::new(Provider::Kimi));
+        let minimax_oauth = Arc::new(MockOAuthClient::new(Provider::MiniMax));
         let service = AppService::with_assistant(
             SqliteRepository::new(db),
             secrets.clone(),
             provider.clone(),
         )
-        .with_kimi_oauth_client(oauth.clone());
+        .with_kimi_oauth_client(oauth.clone())
+        .with_minimax_oauth_client(minimax_oauth.clone());
         Self {
             _dir: dir,
             db_path,
@@ -49,6 +52,7 @@ impl AssistantFixture {
             secrets,
             provider,
             oauth,
+            minimax_oauth,
         }
     }
 
@@ -99,12 +103,122 @@ pub fn kimi_draft(auth_method: AuthMethod, base_url: &str, model: &str) -> Assis
     }
 }
 
+pub fn minimax_draft(auth_method: AuthMethod, base_url: &str, model: &str) -> AssistantModelDraft {
+    AssistantModelDraft {
+        id: None,
+        provider: Provider::MiniMax,
+        name: "MiniMax".into(),
+        base_url: base_url.into(),
+        model: model.into(),
+        auth_method,
+    }
+}
+
 pub fn sample_tokens(access: &str, refresh: &str, expires_in: i64) -> OAuthTokens {
     OAuthTokens {
         access_token: access.to_string(),
         refresh_token: Some(refresh.to_string()),
         expires_in,
         token_type: "Bearer".to_string(),
+        resource_url: None,
+    }
+}
+
+pub struct MockOAuthClient {
+    provider: Provider,
+    polls: Mutex<VecDeque<Result<DeviceTokenPoll, AppError>>>,
+    refreshes: Mutex<VecDeque<Result<OAuthTokens, AppError>>>,
+    refresh_calls: Mutex<Vec<String>>,
+}
+
+impl MockOAuthClient {
+    pub fn new(provider: Provider) -> Self {
+        Self {
+            provider,
+            polls: Mutex::new(VecDeque::new()),
+            refreshes: Mutex::new(VecDeque::new()),
+            refresh_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn push_poll(&self, outcome: DeviceTokenPoll) {
+        self.polls.lock().unwrap().push_back(Ok(outcome));
+    }
+
+    pub fn push_refresh(&self, tokens: OAuthTokens) {
+        self.refreshes.lock().unwrap().push_back(Ok(tokens));
+    }
+
+    pub fn push_refresh_error(&self, error: AppError) {
+        self.refreshes.lock().unwrap().push_back(Err(error));
+    }
+
+    pub fn refresh_count(&self) -> usize {
+        self.refresh_calls.lock().unwrap().len()
+    }
+}
+
+#[async_trait::async_trait]
+impl OAuthClient for MockOAuthClient {
+    async fn start_flow(
+        &self,
+        _oauth_host: &str,
+        _client_id: &str,
+    ) -> Result<StartedFlow, AppError> {
+        let flow = match self.provider {
+            Provider::Kimi => StartedFlow {
+                grant: FlowGrant::Kimi {
+                    device_code: "device-secret-001".into(),
+                },
+                user_code: "KIMI-1234".into(),
+                verification_uri: "https://www.kimi.com/code/authorize_device?code=KIMI-1234"
+                    .into(),
+                expires_at_ms: 4_000_000_000_000,
+                interval_secs: 5,
+            },
+            Provider::MiniMax => StartedFlow {
+                grant: FlowGrant::MiniMax {
+                    user_code: "MM12-3456".into(),
+                    code_verifier: "minimax-code-verifier-super-secret-0123456789abcdef".into(),
+                },
+                user_code: "MM12-3456".into(),
+                verification_uri:
+                    "https://platform.minimaxi.com/oauth-authorize?user_code=MM12-3456".into(),
+                expires_at_ms: 4_000_000_000_000,
+                interval_secs: 3,
+            },
+        };
+        Ok(flow)
+    }
+
+    async fn poll_flow(
+        &self,
+        _oauth_host: &str,
+        _client_id: &str,
+        _grant: &FlowGrant,
+    ) -> Result<DeviceTokenPoll, AppError> {
+        self.polls
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err(AppError::Network("Unexpected extra poll".into())))
+    }
+
+    async fn refresh_token(
+        &self,
+        _oauth_host: &str,
+        _client_id: &str,
+        refresh_token: &str,
+    ) -> Result<OAuthTokens, AppError> {
+        self.refresh_calls
+            .lock()
+            .unwrap()
+            .push(refresh_token.to_string());
+        self.refreshes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err(AppError::Network("Unexpected refresh call".into())))
     }
 }
 
@@ -170,86 +284,14 @@ impl ProviderCatalog for MockProviderCatalog {
         _context: ChatContext,
     ) -> Result<ChatResult, AppError> {
         if api_key.map(str::is_empty).unwrap_or(true) {
-            return Err(AppError::SecretStore("Mock provider credential is required".into()));
+            return Err(AppError::SecretStore(
+                "Mock provider credential is required".into(),
+            ));
         }
         self.chats
             .lock()
             .unwrap()
             .pop()
             .ok_or_else(|| AppError::Network("Mock provider failure".into()))
-    }
-}
-
-#[derive(Default)]
-pub struct MockKimiOAuthClient {
-    polls: Mutex<VecDeque<Result<DeviceTokenPoll, AppError>>>,
-    refreshes: Mutex<VecDeque<Result<OAuthTokens, AppError>>>,
-    refresh_calls: Mutex<Vec<String>>,
-}
-
-impl MockKimiOAuthClient {
-    pub fn push_poll(&self, outcome: DeviceTokenPoll) {
-        self.polls.lock().unwrap().push_back(Ok(outcome));
-    }
-
-    pub fn push_refresh(&self, tokens: OAuthTokens) {
-        self.refreshes.lock().unwrap().push_back(Ok(tokens));
-    }
-
-    pub fn push_refresh_error(&self, error: AppError) {
-        self.refreshes.lock().unwrap().push_back(Err(error));
-    }
-
-    pub fn refresh_count(&self) -> usize {
-        self.refresh_calls.lock().unwrap().len()
-    }
-}
-
-#[async_trait::async_trait]
-impl KimiOAuthClient for MockKimiOAuthClient {
-    async fn request_device_authorization(
-        &self,
-        _oauth_host: &str,
-        _client_id: &str,
-    ) -> Result<DeviceAuthorization, AppError> {
-        Ok(DeviceAuthorization {
-            device_code: "device-secret-001".into(),
-            user_code: "KIMI-1234".into(),
-            verification_uri: "https://www.kimi.com/code/authorize_device".into(),
-            verification_uri_complete: "https://www.kimi.com/code/authorize_device?code=KIMI-1234"
-                .into(),
-            expires_in: 300,
-            interval: 5,
-        })
-    }
-
-    async fn poll_device_token(
-        &self,
-        _oauth_host: &str,
-        _client_id: &str,
-        _device_code: &str,
-    ) -> Result<DeviceTokenPoll, AppError> {
-        self.polls
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| Err(AppError::Network("Unexpected extra poll".into())))
-    }
-
-    async fn refresh_token(
-        &self,
-        _oauth_host: &str,
-        _client_id: &str,
-        refresh_token: &str,
-    ) -> Result<OAuthTokens, AppError> {
-        self.refresh_calls
-            .lock()
-            .unwrap()
-            .push(refresh_token.to_string());
-        self.refreshes
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| Err(AppError::Network("Unexpected refresh call".into())))
     }
 }

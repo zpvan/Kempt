@@ -1,6 +1,6 @@
 mod common;
 
-use common::assistant::{kimi_draft, sample_model, sample_tokens, AssistantFixture};
+use common::assistant::{kimi_draft, minimax_draft, sample_model, sample_tokens, AssistantFixture};
 use kempt_core::{
     assistant::{
         AssistantModel, AssistantModelRecord, AssistantRepository, AuthMethod,
@@ -10,7 +10,8 @@ use kempt_core::{
     dispatch::dispatch,
     error::AppError,
     oauth::{
-        DeviceTokenPoll, KimiOAuthStartRequest, OAuthTokens, StoredOAuthToken, OAUTH_SIGNIN_MSG,
+        DeviceTokenPoll, OAuthPollStatus, OAuthStartRequest, OAuthTokens, StoredOAuthToken,
+        OAUTH_SIGNIN_MSG,
     },
     secrets::SecretStore,
 };
@@ -29,7 +30,7 @@ fn secret_ref_for(db_path: &std::path::Path, model_id: &str) -> (String, String)
 async fn login_session(fixture: &AssistantFixture) -> String {
     let start = fixture
         .service
-        .start_kimi_oauth(KimiOAuthStartRequest::default())
+        .start_oauth(OAuthStartRequest::default())
         .await
         .unwrap();
     fixture
@@ -37,15 +38,8 @@ async fn login_session(fixture: &AssistantFixture) -> String {
         .push_poll(DeviceTokenPoll::Success(sample_tokens(
             "at-1", "rt-1", 3600,
         )));
-    let polled = fixture
-        .service
-        .poll_kimi_oauth(&start.session_id)
-        .await
-        .unwrap();
-    assert_eq!(
-        polled.status,
-        kempt_core::oauth::KimiOAuthPollStatus::Success
-    );
+    let polled = fixture.service.poll_oauth(&start.session_id).await.unwrap();
+    assert_eq!(polled.status, kempt_core::oauth::OAuthPollStatus::Success);
     start.session_id
 }
 
@@ -73,8 +67,8 @@ async fn oauth_start_rpc_hides_device_code_and_poll_is_idempotent() {
     let fixture = AssistantFixture::new();
     let started = dispatch(
         &fixture.service,
-        "assistant.kimi.oauth.start",
-        serde_json::json!({"baseUrl": "https://api.kimi.com/coding/v1"}),
+        "assistant.oauth.start",
+        serde_json::json!({"provider": "kimi", "baseUrl": "https://api.kimi.com/coding/v1"}),
     )
     .await
     .unwrap();
@@ -86,11 +80,8 @@ async fn oauth_start_rpc_hides_device_code_and_poll_is_idempotent() {
     fixture
         .oauth
         .push_poll(DeviceTokenPoll::Pending { slow_down: true });
-    let pending = fixture.service.poll_kimi_oauth(&session_id).await.unwrap();
-    assert_eq!(
-        pending.status,
-        kempt_core::oauth::KimiOAuthPollStatus::Pending
-    );
+    let pending = fixture.service.poll_oauth(&session_id).await.unwrap();
+    assert_eq!(pending.status, kempt_core::oauth::OAuthPollStatus::Pending);
     assert_eq!(pending.interval, 10);
 
     fixture
@@ -98,13 +89,10 @@ async fn oauth_start_rpc_hides_device_code_and_poll_is_idempotent() {
         .push_poll(DeviceTokenPoll::Success(sample_tokens(
             "at-1", "rt-1", 3600,
         )));
-    let done = fixture.service.poll_kimi_oauth(&session_id).await.unwrap();
-    assert_eq!(done.status, kempt_core::oauth::KimiOAuthPollStatus::Success);
-    let again = fixture.service.poll_kimi_oauth(&session_id).await.unwrap();
-    assert_eq!(
-        again.status,
-        kempt_core::oauth::KimiOAuthPollStatus::Success
-    );
+    let done = fixture.service.poll_oauth(&session_id).await.unwrap();
+    assert_eq!(done.status, kempt_core::oauth::OAuthPollStatus::Success);
+    let again = fixture.service.poll_oauth(&session_id).await.unwrap();
+    assert_eq!(again.status, kempt_core::oauth::OAuthPollStatus::Success);
 }
 
 #[tokio::test]
@@ -112,44 +100,27 @@ async fn oauth_poll_denied_and_expired_clear_sessions() {
     let fixture = AssistantFixture::new();
     let start = fixture
         .service
-        .start_kimi_oauth(KimiOAuthStartRequest::default())
+        .start_oauth(OAuthStartRequest::default())
         .await
         .unwrap();
     fixture.oauth.push_poll(DeviceTokenPoll::Denied);
-    let denied = fixture
-        .service
-        .poll_kimi_oauth(&start.session_id)
-        .await
-        .unwrap();
-    assert_eq!(
-        denied.status,
-        kempt_core::oauth::KimiOAuthPollStatus::Denied
-    );
-    let after = fixture
-        .service
-        .poll_kimi_oauth(&start.session_id)
-        .await
-        .unwrap();
-    assert_eq!(
-        after.status,
-        kempt_core::oauth::KimiOAuthPollStatus::Expired
-    );
+    let denied = fixture.service.poll_oauth(&start.session_id).await.unwrap();
+    assert_eq!(denied.status, kempt_core::oauth::OAuthPollStatus::Denied);
+    let after = fixture.service.poll_oauth(&start.session_id).await.unwrap();
+    assert_eq!(after.status, kempt_core::oauth::OAuthPollStatus::Expired);
 
     let start2 = fixture
         .service
-        .start_kimi_oauth(KimiOAuthStartRequest::default())
+        .start_oauth(OAuthStartRequest::default())
         .await
         .unwrap();
     fixture.oauth.push_poll(DeviceTokenPoll::Expired);
     let expired = fixture
         .service
-        .poll_kimi_oauth(&start2.session_id)
+        .poll_oauth(&start2.session_id)
         .await
         .unwrap();
-    assert_eq!(
-        expired.status,
-        kempt_core::oauth::KimiOAuthPollStatus::Expired
-    );
+    assert_eq!(expired.status, kempt_core::oauth::OAuthPollStatus::Expired);
 }
 
 #[tokio::test]
@@ -178,11 +149,8 @@ async fn oauth_save_persists_tokens_and_consumes_session() {
     let stored = fixture.secrets.get(&secret_ref).unwrap();
     assert!(stored.contains("at-1") && stored.contains("rt-1"));
 
-    let after = fixture.service.poll_kimi_oauth(&sid).await.unwrap();
-    assert_eq!(
-        after.status,
-        kempt_core::oauth::KimiOAuthPollStatus::Expired
-    );
+    let after = fixture.service.poll_oauth(&sid).await.unwrap();
+    assert_eq!(after.status, kempt_core::oauth::OAuthPollStatus::Expired);
 }
 
 #[tokio::test]
@@ -197,6 +165,7 @@ async fn expired_token_refreshes_and_persists_updated_credentials() {
         expires_at: 1,
         token_type: "Bearer".into(),
         oauth_host: "https://auth.kimi.com".into(),
+        resource_url: None,
     };
     fixture
         .secrets
@@ -207,6 +176,7 @@ async fn expired_token_refreshes_and_persists_updated_credentials() {
         refresh_token: None,
         expires_in: 3600,
         token_type: "Bearer".into(),
+        resource_url: None,
     });
 
     fixture
@@ -242,6 +212,7 @@ async fn failed_refresh_prompts_sign_in_without_sending_request() {
         expires_at: 1,
         token_type: "Bearer".into(),
         oauth_host: "https://auth.kimi.com".into(),
+        resource_url: None,
     };
     fixture
         .secrets
@@ -427,4 +398,230 @@ async fn missing_keychain_secret_for_oauth_prompts_sign_in() {
         err.to_string().contains("sign in with Kimi"),
         "unexpected error: {err}"
     );
+}
+
+fn mm_resource_tokens(access: &str, refresh: &str, expires_in: i64, url: &str) -> OAuthTokens {
+    let mut t = sample_tokens(access, refresh, expires_in);
+    t.resource_url = Some(url.to_string());
+    t
+}
+
+async fn mm_login(fixture: &AssistantFixture, tokens: OAuthTokens) -> String {
+    let req = OAuthStartRequest {
+        provider: Provider::MiniMax,
+        oauth_host: None,
+        base_url: Some("https://api.minimaxi.com/anthropic".into()),
+    };
+    let started = fixture.service.start_oauth(req).await.unwrap();
+    let mm = &fixture.minimax_oauth;
+    mm.push_poll(DeviceTokenPoll::Pending { slow_down: false });
+    let p1 = fixture
+        .service
+        .poll_oauth(&started.session_id)
+        .await
+        .unwrap();
+    assert_eq!(p1.status, OAuthPollStatus::Pending);
+    mm.push_poll(DeviceTokenPoll::Success(tokens));
+    let p2 = fixture
+        .service
+        .poll_oauth(&started.session_id)
+        .await
+        .unwrap();
+    assert_eq!(p2.status, OAuthPollStatus::Success);
+    started.session_id
+}
+
+#[tokio::test]
+async fn minimax_oauth_start_rpc_hides_code_verifier() {
+    let fixture = AssistantFixture::new();
+    let started = dispatch(
+        &fixture.service,
+        "assistant.oauth.start",
+        serde_json::json!({"provider": "minimax", "baseUrl": "https://api.minimaxi.com/anthropic"}),
+    )
+    .await
+    .unwrap();
+    let serialized = serde_json::to_string(&started).unwrap();
+    assert!(!serialized.contains("codeVerifier"));
+    assert!(!serialized.contains("minimax-code-verifier-super-secret"));
+    assert_eq!(started["userCode"], "MM12-3456");
+}
+
+#[tokio::test]
+async fn minimax_oauth_save_uses_resource_url_and_keeps_custom_base_url() {
+    let fixture = AssistantFixture::new();
+    fixture.provider.set_model_ids(&["MiniMax-M3"]);
+    let resource = "https://resource-1.minimaxi.com/anthropic/";
+    let sid = mm_login(
+        &fixture,
+        mm_resource_tokens("mm-at-1", "mm-rt-1", 3600, resource),
+    )
+    .await;
+    let saved = fixture
+        .service
+        .save_model(
+            minimax_draft(
+                AuthMethod::OAuth,
+                "https://api.minimaxi.com/anthropic",
+                "MiniMax-M3",
+            ),
+            None,
+            Some(sid),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved[0].auth_method, AuthMethod::OAuth);
+    assert_eq!(
+        saved[0].base_url,
+        "https://resource-1.minimaxi.com/anthropic"
+    );
+    let (secret_ref, db_auth) = secret_ref_for(&fixture.db_path, &saved[0].id);
+    assert_eq!(db_auth, "oauth");
+    let raw = fixture.secrets.get(&secret_ref).unwrap();
+    let stored: StoredOAuthToken = serde_json::from_str(&raw).unwrap();
+    assert_eq!(stored.access_token, "mm-at-1");
+    assert_eq!(
+        stored.resource_url.as_deref(),
+        Some("https://resource-1.minimaxi.com/anthropic/")
+    );
+}
+
+#[tokio::test]
+async fn minimax_oauth_keeps_custom_base_url_and_refreshes_token() {
+    let fixture = AssistantFixture::new();
+    fixture.provider.set_model_ids(&["MiniMax-M3"]);
+    let sid = mm_login(
+        &fixture,
+        mm_resource_tokens(
+            "mm-at-old",
+            "mm-rt-old",
+            3600,
+            "https://res.example.com/anthropic",
+        ),
+    )
+    .await;
+    let custom_base = "https://api.minimaxi.com/anthropic/v1";
+    let saved = fixture
+        .service
+        .save_model(
+            minimax_draft(AuthMethod::OAuth, custom_base, "MiniMax-M3"),
+            None,
+            Some(sid),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved[0].base_url, custom_base);
+    let model_id = saved[0].id.clone();
+    let (secret_ref, _) = secret_ref_for(&fixture.db_path, &model_id);
+
+    let stale = StoredOAuthToken {
+        access_token: "mm-stale".into(),
+        refresh_token: "mm-rt-keep".into(),
+        expires_at: 1,
+        token_type: "Bearer".into(),
+        oauth_host: "https://account.minimaxi.com".into(),
+        resource_url: None,
+    };
+    fixture
+        .secrets
+        .set(&secret_ref, &serde_json::to_string(&stale).unwrap())
+        .unwrap();
+    let mut fresh_tokens = sample_tokens("mm-at-fresh", "unused", 3600);
+    fresh_tokens.refresh_token = None;
+    fresh_tokens.resource_url = Some("https://res.example.com/new".into());
+    fixture.minimax_oauth.push_refresh(fresh_tokens);
+    fixture
+        .service
+        .available_models(AvailableModelsRequest {
+            id: Some(model_id.clone()),
+            provider: Provider::MiniMax,
+            base_url: None,
+            api_key: None,
+            auth_method: None,
+            oauth_session_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.provider.model_calls().last().unwrap().1.as_deref(),
+        Some("mm-at-fresh")
+    );
+    let refreshed: StoredOAuthToken =
+        serde_json::from_str(&fixture.secrets.get(&secret_ref).unwrap()).unwrap();
+    assert_eq!(refreshed.refresh_token, "mm-rt-keep");
+    assert_eq!(
+        refreshed.resource_url.as_deref(),
+        Some("https://res.example.com/new")
+    );
+    assert_eq!(fixture.minimax_oauth.refresh_count(), 1);
+
+    fixture.secrets.delete(&secret_ref).unwrap();
+    let missing_err = fixture
+        .service
+        .available_models(AvailableModelsRequest {
+            id: Some(model_id),
+            provider: Provider::MiniMax,
+            base_url: None,
+            api_key: None,
+            auth_method: None,
+            oauth_session_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        missing_err.to_string().contains("sign in with MiniMax"),
+        "unexpected error: {missing_err}"
+    );
+}
+
+#[tokio::test]
+async fn minimax_oauth_allows_fallback_save_and_urls_differ_for_api_key() {
+    let fixture = AssistantFixture::new();
+    let sid = mm_login(&fixture, sample_tokens("mm-at-x", "mm-rt-x", 3600)).await;
+    fixture.provider.set_fail_models(true);
+    fixture.provider.set_model_ids(&["other-model"]);
+    let custom = fixture
+        .service
+        .save_model(
+            minimax_draft(
+                AuthMethod::OAuth,
+                "https://custom-mm.example.com/api",
+                "MiniMax-Custom-Model",
+            ),
+            None,
+            Some(sid),
+        )
+        .await
+        .unwrap();
+    assert!(custom.iter().any(|m| m.model == "MiniMax-Custom-Model"));
+
+    let api_key_err = fixture
+        .service
+        .save_model(
+            minimax_draft(
+                AuthMethod::ApiKey,
+                "https://api.minimax.cn/v1",
+                "Custom-Not-Listed",
+            ),
+            Some("minimax-api-key-123456".into()),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(api_key_err.to_string().contains("Mock models failure"));
+
+    let bad_host_err = fixture
+        .service
+        .save_model(
+            minimax_draft(
+                AuthMethod::ApiKey,
+                "https://custom-mm.example.com/api",
+                "MiniMax-M3",
+            ),
+            Some("minimax-api-key-123456".into()),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(bad_host_err.to_string().contains("MiniMax provider host"));
 }

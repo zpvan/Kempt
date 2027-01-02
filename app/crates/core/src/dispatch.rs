@@ -3,7 +3,7 @@ use crate::{
     backup::{BackupRepository, FullBackup},
     chat::{ActionResult, ChatRepository, ChatRequest},
     diary::DiaryUpsertInput,
-    oauth::{KimiOAuthPollRequest, KimiOAuthStartRequest},
+    oauth::{OAuthPollRequest, OAuthStartRequest},
     error::AppError,
     model::{Status, Task, WorkLog},
     repository::DiaryRepository,
@@ -218,14 +218,14 @@ where
                     .await?,
             )
         }
-        "assistant.kimi.oauth.start" => output(
+        "assistant.oauth.start" => output(
             service
-                .start_kimi_oauth(parse::<KimiOAuthStartRequest>(payload)?)
+                .start_oauth(parse::<OAuthStartRequest>(payload)?)
                 .await?,
         ),
-        "assistant.kimi.oauth.poll" => output(
+        "assistant.oauth.poll" => output(
             service
-                .poll_kimi_oauth(&parse::<KimiOAuthPollRequest>(payload)?.session_id)
+                .poll_oauth(&parse::<OAuthPollRequest>(payload)?.session_id)
                 .await?,
         ),
 
