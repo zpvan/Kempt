@@ -184,5 +184,39 @@ describe("AssistantSettings Kimi auth", () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(pollCount).toBe(beforeClose);
   });
+
+  it("uses custom styled model suggestions instead of native datalist", async () => {
+    rpcMocks.handlers.set("assistant.models.available", () => ({
+      models: [{ id: "k3.2-flash", displayName: "K3.2 Flash" }, { id: "k3.1-pro", displayName: "K3.1 Pro" }],
+      defaultModelId: "k3.2-flash",
+      fallback: false,
+    }));
+    await act(async () => {
+      root.render(<AssistantSettings models={[]} onDone={() => {}} />);
+    });
+    const addButton = container.querySelector<HTMLButtonElement>(".add-model-button")!;
+    await act(async () => { addButton.click(); });
+    const loadButton = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("读取可用模型"))!;
+    await act(async () => { loadButton.click(); });
+    await tick(20);
+
+    expect(container.querySelector("datalist")).toBeNull();
+    const modelInput = container.querySelector<HTMLInputElement>('[data-testid="model-id-input"]')!;
+    await act(async () => {
+      modelInput.focus();
+      modelInput.dispatchEvent(new Event("focusin", { bubbles: true }));
+    });
+
+    const list = container.querySelector('[data-testid="model-suggestions"]');
+    expect(list, "custom suggestion list should be visible").not.toBeNull();
+    expect(list!.getAttribute("role")).toBe("listbox");
+    const option = container.querySelector<HTMLElement>('[data-suggestion-id="k3.1-pro"]')!;
+    expect(option).not.toBeNull();
+    await act(async () => {
+      option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    });
+    expect(modelInput.value).toBe("k3.1-pro");
+    expect(container.querySelector('[data-testid="model-suggestions"]')).toBeNull();
+  });
 });
 

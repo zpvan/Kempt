@@ -38,6 +38,9 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
   const [oauthPhase, setOauthPhase] = useState<"idle" | "pending" | "success" | "error">("idle");
   const [oauthSession, setOauthSession] = useState<OAuthStartResult | null>(null);
   const [copied, setCopied] = useState(false);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [filterActive, setFilterActive] = useState(false);
+  const modelInputRef = useRef<HTMLDivElement>(null);
   const pollCancelRef = useRef(false);
   const onSuccess = (data: AssistantModelConfig[]) => {
     queryClient.setQueryData(modelsKey, data);
@@ -52,6 +55,20 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
   const oauthPoll = useRpcMutation<{ sessionId: string }, OAuthPollResult>("assistant.kimi.oauth.poll");
 
   useEffect(() => () => { pollCancelRef.current = true; }, []);
+
+  useEffect(() => {
+    const onDocMouseDown = (event: MouseEvent) => {
+      if (modelInputRef.current && !modelInputRef.current.contains(event.target as Node)) {
+        setSuggestionsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, []);
+
+  const filteredSuggestions = form
+    ? available.filter((item) => !filterActive || item.id.toLowerCase().includes(form.model.trim().toLowerCase()))
+    : [];
 
   const loadModels = async (current: FormState, sessionIdOverride?: string) => {
     setError("");
@@ -286,8 +303,31 @@ export default function AssistantSettings({ models, onDone }: { models: Assistan
         <input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder={`${form.provider === "kimi" ? "Kimi" : "MiniMax"} ${form.model}`} maxLength={100} />
       </label>
       <label><span>{t("modelId")}</span>
-        <input data-testid="model-id-input" required list="assistant-model-options" value={form.model} onChange={(event) => setForm({ ...form, model: event.target.value })} placeholder={form.provider === "kimi" ? t("kimiModelIdHint") : undefined} />
-        <datalist id="assistant-model-options">{available.map((item) => <option key={item.id} value={item.id}>{item.displayName || item.id}</option>)}</datalist>
+        <div className="model-id-combobox" ref={modelInputRef}>
+          <input
+            data-testid="model-id-input"
+            required
+            autoComplete="off"
+            value={form.model}
+            onFocus={() => { if (available.length) { setFilterActive(false); setSuggestionsOpen(true); } }}
+            onChange={(event) => { setForm({ ...form, model: event.target.value }); setFilterActive(true); setSuggestionsOpen(true); }}
+            placeholder={form.provider === "kimi" ? t("kimiModelIdHint") : undefined}
+          />
+          {suggestionsOpen && filteredSuggestions.length > 0 && <div className="model-suggestions" role="listbox" data-testid="model-suggestions">
+            {filteredSuggestions.map((item) => <button
+              type="button"
+              role="option"
+              aria-selected={item.id === form.model}
+              key={item.id}
+              data-suggestion-id={item.id}
+              className={item.id === form.model ? "active" : ""}
+              onMouseDown={(event) => { event.preventDefault(); setForm({ ...form, model: item.id }); setFilterActive(false); setSuggestionsOpen(false); }}
+            >
+              <span>{item.displayName || item.id}</span>
+              {item.displayName ? <small>{item.id}</small> : null}
+            </button>)}
+          </div>}
+        </div>
       </label>
       <button type="button" className="button secondary" disabled={availableMutation.isPending} onClick={() => void loadModels(form)}>{availableMutation.isPending ? t("thinking") : t("loadModels")}</button>
       {loaded && <p className="security-message" role="status">{loaded}</p>}

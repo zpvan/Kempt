@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Check, Copy, Send, Settings, Sparkles, Trash2, UserRound, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -7,6 +7,7 @@ import { useRpcMutation, useRpcQuery } from "@/services/rpc";
 import { usePreferences } from "@/providers/preferences";
 import AssistantSettings, { type AssistantModelConfig } from "./AssistantSettings";
 import { formatChatError } from "@/lib/chatError";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 type AssistantAction = { id: string; messageId?: string | null; action: string; summary: string; status: string };
 type ChatMessage = { id: string; role: "user" | "assistant"; content: string; createdAt: number; actions?: AssistantAction[] };
@@ -29,9 +30,15 @@ export default function AssistantPanel({ workspaceId, onClose, onTasks }: { work
   const modelsQuery = useRpcQuery<AssistantModelConfig[]>("assistant.models.list");
   const historyQuery = useRpcQuery<ChatMessage[]>("assistant.chat.history", { workspaceId });
   const actionsQuery = useRpcQuery<AssistantAction[]>("assistant.chat.actions", { workspaceId });
-  const models = (modelsQuery.data ?? []) as AssistantModelConfig[];
-  const actionItems = (actionsQuery.data ?? []) as AssistantAction[];
-  useEffect(() => { if (modelsQuery.data) { const preferred = models.find((model) => model.isDefault) ?? models[0]; if (preferred) setSelectedModel((current) => current || preferred.id); if (!models.length) setSettingsOpen(true); } }, [modelsQuery.data]);
+  const models = useMemo(() => (modelsQuery.data ?? []) as AssistantModelConfig[], [modelsQuery.data]);
+  const actionItems = useMemo(() => (actionsQuery.data ?? []) as AssistantAction[], [actionsQuery.data]);
+  useEffect(() => {
+    if (modelsQuery.data) {
+      const preferred = models.find((model) => model.isDefault) ?? models[0];
+      setSelectedModel((current) => (current && models.some((model) => model.id === current) ? current : preferred?.id ?? ""));
+      if (!models.length) setSettingsOpen(true);
+    }
+  }, [models, modelsQuery.data]);
   useEffect(() => {
     if (!historyQuery.data) return;
     setMessages(historyQuery.data.map((message) => ({ id: message.id, role: message.role, content: message.content, createdAt: message.createdAt, actions: actionItems.filter((action) => action.messageId === message.id) })));
@@ -44,9 +51,12 @@ export default function AssistantPanel({ workspaceId, onClose, onTasks }: { work
   const send = (text?: string) => {
     const message = (text ?? input).trim();
     if (!message || chat.isPending || !models.length) return;
+    const effectiveModelId = models.some((model) => model.id === selectedModel)
+      ? selectedModel
+      : models.find((model) => model.isDefault)?.id ?? models[0]?.id ?? "";
     setMessages((current) => [...current, { id: crypto.randomUUID(), role: "user", content: message, createdAt: Date.now() }]);
     setInput("");
-    chat.mutate({ workspaceId, modelId: selectedModel || undefined, message }, {
+    chat.mutate({ workspaceId, modelId: effectiveModelId || undefined, message }, {
       onSuccess: (result) => {
         const messageId = crypto.randomUUID();
         setMessages((current) => [...current, { id: messageId, role: "assistant", content: result.text, createdAt: Date.now(), actions: result.actions.map((action) => ({ ...action, messageId: action.messageId ?? messageId })) }]);
@@ -95,7 +105,12 @@ export default function AssistantPanel({ workspaceId, onClose, onTasks }: { work
     <aside className="assistant-panel" style={{ width }} role="dialog" aria-modal="true" aria-label={t("assistant")}>
       <div className="assistant-resize-handle" role="separator" aria-orientation="vertical" aria-label={t("resizeAssistant")} title={t("resizeAssistant")} tabIndex={0} onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); resizeStart.current = { x: event.clientX, width }; }} onPointerMove={(event) => { if (resizeStart.current) resize(event.clientX); }} onPointerUp={() => { resizeStart.current = null; }} onPointerCancel={() => { resizeStart.current = null; }} onDoubleClick={() => { setWidth(440); localStorage.setItem("kempt.assistant.width", "440"); }} onKeyDown={(event) => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); const next = Math.max(320, Math.min(760, width + (event.key === "ArrowLeft" ? 20 : -20))); setWidth(next); localStorage.setItem("kempt.assistant.width", String(next)); } }}><i /></div>
       <header className="assistant-header"><div className="assistant-title"><Bot size={22} /><div><h2>{t("assistant")}</h2><p>{t("assistantSubtitle")}</p></div></div><button className="icon-button" onClick={onClose} aria-label={t("closeAssistant")}><X size={20} /></button></header>
-      <div className="assistant-model-bar"><select value={selectedModel} onChange={(event) => setSelectedModel(event.target.value)} aria-label={t("defaultModel")}>{models.map((model) => <option key={model.id} value={model.id}>{model.name} · {model.model}</option>)}</select><button className={`icon-button small ${settingsOpen ? "active" : ""}`} onClick={() => setSettingsOpen(!settingsOpen)} aria-label={t("modelSettings")}><Settings size={17} /></button><button className="icon-button small" disabled={!messages.length} onClick={() => clear.mutate({ workspaceId }, { onSuccess: () => setMessages([]) })} aria-label={t("clearChat")}><Trash2 size={16} /></button></div>
+      <div className="assistant-model-bar"><Select value={selectedModel || undefined} onValueChange={setSelectedModel}>
+        <SelectTrigger aria-label={t("defaultModel")} data-testid="model-switcher" className="assistant-model-trigger"><SelectValue placeholder={t("modelSettings")} /></SelectTrigger>
+        <SelectContent position="popper" align="start" className="assistant-model-select-content">
+          {models.map((model) => <SelectItem key={model.id} value={model.id} className="text-xs">{model.name} · {model.model}</SelectItem>)}
+        </SelectContent>
+      </Select><button className={`icon-button small ${settingsOpen ? "active" : ""}`} onClick={() => setSettingsOpen(!settingsOpen)} aria-label={t("modelSettings")}><Settings size={17} /></button><button className="icon-button small" disabled={!messages.length} onClick={() => clear.mutate({ workspaceId }, { onSuccess: () => setMessages([]) })} aria-label={t("clearChat")}><Trash2 size={16} /></button></div>
       {copyError && <span className="copy-error">{t("copyFailed")}</span>}
       {settingsOpen ? <AssistantSettings models={models} onDone={() => setSettingsOpen(false)} /> : <>
         <div className="assistant-messages" ref={scrollRef}>{messages.length ? messages.map((message) => <article className={`chat-message ${message.role}`} key={message.id}><span className="chat-avatar">{message.role === "user" ? <UserRound size={14} /> : <Bot size={14} />}</span><div className="chat-bubble">{message.role === "assistant" && <button className="chat-copy" onClick={() => void copyMessage(message.id, message.content)} aria-label={copiedId === message.id ? t("copied") : t("copy")} title={copiedId === message.id ? t("copied") : t("copy")}>{copiedId === message.id ? <Check size={13} /> : <Copy size={13} />}</button>}{message.role === "assistant" ? <div className="chat-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: (props) => <a {...props} target="_blank" rel="noreferrer" /> }}>{message.content}</ReactMarkdown></div> : <p>{message.content}</p>}{renderActions(message)}</div></article>) : <div className="assistant-empty"><Sparkles size={26} /><h3>{t("assistantEmpty")}</h3><p>{t("assistantEmptyHint")}</p><div className="assistant-suggestions"><button onClick={() => send(t("summarizeWork"))}>{t("summarizeWork")}</button><button onClick={() => send(t("todayFocus"))}>{t("todayFocus")}</button><button onClick={() => send(t("createTaskExample"))}>{t("createTaskExample")}</button></div></div>}
