@@ -496,7 +496,10 @@ impl<R: crate::assistant::AssistantRepository> AppService<R> {
         } else if let Some(record) = existing
             .filter(|r| r.model.auth_method == AuthMethod::OAuth && !r.secret_ref.is_empty())
         {
-            let raw = self.secrets()?.get(&record.secret_ref)?;
+            let raw = self
+                .secrets()?
+                .get(&record.secret_ref)
+                .map_err(|_| AppError::SecretStore(OAUTH_SIGNIN_MSG.into()))?;
             let parsed = serde_json::from_str::<StoredOAuthToken>(&raw)
                 .map_err(|_| AppError::SecretStore(OAUTH_SIGNIN_MSG.into()))?;
             (parsed, false)

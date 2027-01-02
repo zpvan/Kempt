@@ -403,3 +403,28 @@ async fn kimi_fallback_list_allows_model_not_in_fallback_candidates() {
         .unwrap();
     assert!(models.iter().any(|m| m.model == "k3-256k-custom"));
 }
+
+#[tokio::test]
+async fn missing_keychain_secret_for_oauth_prompts_sign_in() {
+    let fixture = AssistantFixture::new();
+    let model_id = save_oauth_model(&fixture).await;
+    let (secret_ref, _) = secret_ref_for(&fixture.db_path, &model_id);
+    fixture.secrets.delete(&secret_ref).unwrap();
+
+    let err = fixture
+        .service
+        .available_models(AvailableModelsRequest {
+            id: Some(model_id),
+            provider: Provider::Kimi,
+            base_url: None,
+            api_key: None,
+            auth_method: None,
+            oauth_session_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("sign in with Kimi"),
+        "unexpected error: {err}"
+    );
+}

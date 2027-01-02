@@ -6,6 +6,7 @@ import type { Task } from "@/lib/tasks";
 import { useRpcMutation, useRpcQuery } from "@/services/rpc";
 import { usePreferences } from "@/providers/preferences";
 import AssistantSettings, { type AssistantModelConfig } from "./AssistantSettings";
+import { formatChatError } from "@/lib/chatError";
 
 type AssistantAction = { id: string; messageId?: string | null; action: string; summary: string; status: string };
 type ChatMessage = { id: string; role: "user" | "assistant"; content: string; createdAt: number; actions?: AssistantAction[] };
@@ -52,7 +53,7 @@ export default function AssistantPanel({ workspaceId, onClose, onTasks }: { work
         onTasks(result.tasks);
         void actionsQuery.refetch();
       },
-      onError: () => setMessages((current) => [...current, { id: crypto.randomUUID(), role: "assistant", content: t("modelSwitchFailed"), createdAt: Date.now() }]),
+      onError: (reason) => setMessages((current) => [...current, { id: crypto.randomUUID(), role: "assistant", content: formatChatError(reason, t("modelSwitchFailed")), createdAt: Date.now() }]),
     });
   };
   useEffect(() => {

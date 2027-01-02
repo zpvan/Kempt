@@ -350,7 +350,11 @@ impl<R: AssistantRepository> AppService<R> {
             let secret_is_api_key = provider != Provider::Kimi
                 || record.model.auth_method == AuthMethod::ApiKey;
             if !record.secret_ref.is_empty() && secret_is_api_key {
-                return self.secrets()?.get(&record.secret_ref).map(Some);
+                return self.secrets()?.get(&record.secret_ref).map(Some).map_err(|_| {
+                    AppError::SecretStore(
+                        "Saved API key is missing from system keychain; please re-enter API key".into(),
+                    )
+                });
             }
         }
         Ok(None)

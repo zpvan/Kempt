@@ -141,7 +141,7 @@ fn chat_request_body(config: &AssistantModel, messages: &[Value]) -> Value {
         Provider::Kimi => json!({
             "model": config.model,
             "messages": messages,
-            "max_tokens": 4096
+            "max_tokens": 8192
         }),
         Provider::MiniMax => json!({
             "model": config.model,
@@ -189,19 +189,35 @@ fn fallback_models_result() -> AvailableModelsResult {
     AvailableModelsResult {
         models: vec![
             AvailableModel {
+                id: "k3.2-flash".into(),
+                display_name: Some("K3.2 Flash".into()),
+            },
+            AvailableModel {
+                id: "k3.1-pro".into(),
+                display_name: Some("K3.1 Pro".into()),
+            },
+            AvailableModel {
+                id: "k3.1-pro-highspeed".into(),
+                display_name: Some("K3.1 Pro Highspeed".into()),
+            },
+            AvailableModel {
+                id: "k3".into(),
+                display_name: Some("K3".into()),
+            },
+            AvailableModel {
+                id: "k3-256k".into(),
+                display_name: Some("K3 256K".into()),
+            },
+            AvailableModel {
                 id: "kimi-for-coding".into(),
                 display_name: Some("Kimi for Coding".into()),
             },
             AvailableModel {
-                id: "k3".into(),
-                display_name: Some("Kimi K3".into()),
-            },
-            AvailableModel {
-                id: "k3.2-flash".into(),
-                display_name: Some("Kimi K3.2 Flash".into()),
+                id: "kimi-for-coding-highspeed".into(),
+                display_name: Some("Kimi for Coding Highspeed".into()),
             },
         ],
-        default_model_id: Some("kimi-for-coding".into()),
+        default_model_id: Some("k3.2-flash".into()),
         fallback: true,
     }
 }
@@ -214,6 +230,7 @@ fn system_prompt(context: &ChatContext) -> Result<String, AppError> {
         context.workspace_id, tasks
     ))
 }
+
 
 fn strip_code_fence(text: &str) -> &str {
     if text.starts_with("```") && text.ends_with("```") && text.len() >= 6 {
@@ -319,7 +336,7 @@ mod tests {
         let messages = vec![json!({"role": "user", "content": "hi"})];
         let kimi = chat_request_body(&make_config(Provider::Kimi, "https://a"), &messages);
         assert!(kimi.get("response_format").is_none());
-        assert_eq!(kimi["max_tokens"], 4096);
+        assert_eq!(kimi["max_tokens"], 8192);
 
         let mm = chat_request_body(&make_config(Provider::MiniMax, "https://b"), &messages);
         assert_eq!(mm["max_tokens"], 1800);
@@ -335,6 +352,8 @@ mod tests {
 
         let fallback = fallback_models_result();
         assert!(fallback.fallback);
-        assert_eq!(fallback.default_model_id.as_deref(), Some("kimi-for-coding"));
+        assert_eq!(fallback.default_model_id.as_deref(), Some("k3.2-flash"));
+        assert!(fallback.models.iter().any(|m| m.id == "k3.2-flash"));
+        assert!(fallback.models.iter().any(|m| m.id == "k3.1-pro"));
     }
 }
