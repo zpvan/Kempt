@@ -863,3 +863,7 @@ i.diary-heat-cell { cursor: default; }
   .diary-weekdays, .diary-calendar { gap: 4px; }
   .diary-import-body { padding: 16px 19px; }
 }
+
+.kimi-oauth-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: 10px; font-size: 12px; }
+.kimi-oauth-code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 16px; letter-spacing: 1px; font-weight: 700; }
+.kimi-oauth-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
