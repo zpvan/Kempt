@@ -1,5 +1,8 @@
 use crate::{
-    assistant::{AssistantModel, AvailableModel, AvailableModelsResult, Provider, ProviderCatalog},
+    assistant::{
+        AssistantModel, AuthMethod, AvailableModel, AvailableModelsResult, Provider,
+        ProviderCatalog,
+    },
     chat::{ChatContext, ChatResult},
     error::AppError,
 };
@@ -20,6 +23,14 @@ impl ReqwestAiTransport {
     }
 }
 
+fn is_minimax_oauth(config: &AssistantModel) -> bool {
+    config.provider == Provider::MiniMax && config.auth_method == AuthMethod::OAuth
+}
+
+fn uses_fallback_models(config: &AssistantModel) -> bool {
+    config.provider == Provider::Kimi || is_minimax_oauth(config)
+}
+
 #[async_trait::async_trait]
 impl ProviderCatalog for ReqwestAiTransport {
     async fn available_models(
@@ -28,44 +39,54 @@ impl ProviderCatalog for ReqwestAiTransport {
         api_key: Option<&str>,
     ) -> Result<AvailableModelsResult, AppError> {
         let (base_url, key) = effective_credentials(config, api_key)?;
-        let sent = self
-            .client
-            .get(endpoint(&base_url, "models"))
-            .bearer_auth(key.unwrap_or_default())
-            .send()
-            .await;
+        let minimax_oauth = is_minimax_oauth(config);
+        let mut request = if minimax_oauth {
+            self.client
+                .get(endpoint(&minimax_anthropic_api_root(&base_url), "models"))
+                .header("anthropic-version", "2023-06-01")
+        } else {
+            self.client.get(endpoint(&base_url, "models"))
+        };
+        request = request.bearer_auth(key.unwrap_or_default());
+        let fallback = || match config.provider {
+            Provider::Kimi => fallback_models_result(),
+            Provider::MiniMax => minimax_fallback_models_result(),
+        };
+        let sent = request.send().await;
         let response = match sent {
             Ok(response) => response,
             Err(err) => {
-                if config.provider == Provider::Kimi {
-                    return Ok(fallback_models_result());
+                if uses_fallback_models(config) {
+                    return Ok(fallback());
                 }
                 return Err(network_error(err));
             }
         };
         if !response.status().is_success() {
-            if config.provider == Provider::Kimi {
-                return Ok(fallback_models_result());
+            if uses_fallback_models(config) {
+                return Ok(fallback());
             }
             return Err(http_error("Model listing", response).await);
         }
         let payload: Value = match response.json().await {
             Ok(value) => value,
             Err(err) => {
-                if config.provider == Provider::Kimi {
-                    return Ok(fallback_models_result());
+                if uses_fallback_models(config) {
+                    return Ok(fallback());
                 }
                 return Err(network_error(err));
             }
         };
         let Some(models) = parse_models_entries(&payload) else {
-            if config.provider == Provider::Kimi {
-                return Ok(fallback_models_result());
+            if uses_fallback_models(config) {
+                return Ok(fallback());
             }
-            return Err(AppError::Network("Provider returned an invalid model list".into()));
+            return Err(AppError::Network(
+                "Provider returned an invalid model list".into(),
+            ));
         };
-        if models.is_empty() && config.provider == Provider::Kimi {
-            return Ok(fallback_models_result());
+        if models.is_empty() && uses_fallback_models(config) {
+            return Ok(fallback());
         }
         let default_model_id = payload
             .get("defaultModelId")
@@ -87,6 +108,31 @@ impl ProviderCatalog for ReqwestAiTransport {
         context: ChatContext,
     ) -> Result<ChatResult, AppError> {
         let (base_url, key) = effective_credentials(config, api_key)?;
+        if is_minimax_oauth(config) {
+            let system = system_prompt(&context)?;
+            let raw_messages: Vec<Value> = context
+                .messages
+                .iter()
+                .map(|message| json!({"role": message.role, "content": message.content}))
+                .collect();
+            let body = anthropic_request_body(config, &system, &raw_messages);
+            let response = self
+                .client
+                .post(endpoint(&minimax_anthropic_api_root(&base_url), "messages"))
+                .bearer_auth(key.unwrap_or_default())
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+                .send()
+                .await
+                .map_err(network_error)?;
+            if !response.status().is_success() {
+                return Err(http_error("MiniMax Anthropic chat", response).await);
+            }
+            let payload: Value = response.json().await.map_err(network_error)?;
+            let text = parse_anthropic_text(&payload)?;
+            return parse_chat_content(&text);
+        }
+
         let mut messages = vec![json!({"role":"system","content":system_prompt(&context)?})];
         messages.extend(
             context
@@ -128,8 +174,16 @@ fn effective_credentials(
         .map(str::to_string);
     if key.is_none() {
         let message = match config.provider {
-            Provider::Kimi => "Kimi credential is required; sign in with Kimi or provide an API key",
-            Provider::MiniMax => "MiniMax API key is required",
+            Provider::Kimi => {
+                "Kimi credential is required; sign in with Kimi or provide an API key"
+            }
+            Provider::MiniMax => {
+                if config.auth_method == AuthMethod::OAuth {
+                    "MiniMax sign-in has expired or is missing; please sign in with MiniMax again"
+                } else {
+                    "MiniMax API key is required"
+                }
+            }
         };
         return Err(AppError::SecretStore(message.into()));
     }
@@ -152,6 +206,64 @@ fn chat_request_body(config: &AssistantModel, messages: &[Value]) -> Value {
     }
 }
 
+pub fn minimax_anthropic_api_root(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
+pub fn anthropic_request_body(
+    config: &AssistantModel,
+    system: &str,
+    messages: &[Value],
+) -> serde_json::Value {
+    let filtered: Vec<Value> = messages
+        .iter()
+        .filter(|m| {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            role == "user" || role == "assistant"
+        })
+        .map(|m| {
+            json!({
+                "role": m.get("role").and_then(Value::as_str).unwrap_or("user"),
+                "content": m.get("content").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    json!({
+        "model": config.model,
+        "max_tokens": 8192,
+        "system": system,
+        "messages": filtered
+    })
+}
+
+pub fn parse_anthropic_text(payload: &Value) -> Result<String, AppError> {
+    let mut parts = Vec::new();
+    if let Some(blocks) = payload.get("content").and_then(Value::as_array) {
+        for item in blocks {
+            let is_text = item.get("type").and_then(Value::as_str) == Some("text");
+            if !is_text {
+                continue;
+            }
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                if !text.trim().is_empty() {
+                    parts.push(text.to_string());
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(AppError::Network(
+            "MiniMax Anthropic response contained no text content".into(),
+        ));
+    }
+    Ok(parts.join("\n"))
+}
+
 fn endpoint(base_url: &str, path: &str) -> String {
     format!("{}/{}", base_url.trim_end_matches('/'), path)
 }
@@ -172,17 +284,46 @@ fn parse_models_entries(payload: &Value) -> Option<Vec<AvailableModel>> {
         entries
             .iter()
             .filter_map(|entry| {
-                entry.get("id").and_then(Value::as_str).map(|id| AvailableModel {
-                    id: id.into(),
-                    display_name: entry
-                        .get("displayName")
-                        .or_else(|| entry.get("display_name"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                })
+                entry
+                    .get("id")
+                    .or_else(|| entry.get("model"))
+                    .and_then(Value::as_str)
+                    .map(|id| AvailableModel {
+                        id: id.into(),
+                        display_name: entry
+                            .get("displayName")
+                            .or_else(|| entry.get("display_name"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    })
             })
             .collect(),
     )
+}
+
+fn minimax_fallback_models_result() -> AvailableModelsResult {
+    AvailableModelsResult {
+        models: vec![
+            AvailableModel {
+                id: "MiniMax-M4".into(),
+                display_name: Some("MiniMax M4".into()),
+            },
+            AvailableModel {
+                id: "MiniMax-M3".into(),
+                display_name: Some("MiniMax M3".into()),
+            },
+            AvailableModel {
+                id: "MiniMax-M3.1-Flash".into(),
+                display_name: Some("MiniMax M3.1 Flash".into()),
+            },
+            AvailableModel {
+                id: "MiniMax-M3.1-Flash-Preview".into(),
+                display_name: Some("MiniMax M3.1 Flash Preview".into()),
+            },
+        ],
+        default_model_id: Some("MiniMax-M3".into()),
+        fallback: true,
+    }
 }
 
 fn fallback_models_result() -> AvailableModelsResult {
@@ -231,7 +372,6 @@ fn system_prompt(context: &ChatContext) -> Result<String, AppError> {
     ))
 }
 
-
 fn strip_code_fence(text: &str) -> &str {
     if text.starts_with("```") && text.ends_with("```") && text.len() >= 6 {
         let inner = &text[3..text.len() - 3];
@@ -261,22 +401,27 @@ fn parse_chat_content(content: &str) -> Result<ChatResult, AppError> {
     if trimmed.is_empty() {
         return Err(AppError::Network("Provider returned empty content".into()));
     }
-    Ok(ChatResult { text: content.to_string(), actions: Vec::new() })
+    Ok(ChatResult {
+        text: content.to_string(),
+        actions: Vec::new(),
+    })
 }
 
 fn value_str(value: &Value) -> String {
-    value.get("text").and_then(Value::as_str).unwrap_or_default().to_string()
+    value
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn network_error(error: reqwest::Error) -> AppError {
     AppError::Network(error.to_string())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assistant::AuthMethod;
 
     fn make_config(provider: Provider, base_url: &str) -> AssistantModel {
         AssistantModel {
@@ -355,5 +500,67 @@ mod tests {
         assert_eq!(fallback.default_model_id.as_deref(), Some("k3.2-flash"));
         assert!(fallback.models.iter().any(|m| m.id == "k3.2-flash"));
         assert!(fallback.models.iter().any(|m| m.id == "k3.1-pro"));
+    }
+
+    #[test]
+    fn minimax_anthropic_root_normalizes_v1_suffix() {
+        assert_eq!(
+            minimax_anthropic_api_root("https://api.minimaxi.com/anthropic"),
+            "https://api.minimaxi.com/anthropic/v1"
+        );
+        assert_eq!(
+            minimax_anthropic_api_root("https://api.minimaxi.com/anthropic/"),
+            "https://api.minimaxi.com/anthropic/v1"
+        );
+        assert_eq!(
+            minimax_anthropic_api_root("https://api.minimaxi.com/anthropic/v1"),
+            "https://api.minimaxi.com/anthropic/v1"
+        );
+    }
+
+    #[test]
+    fn anthropic_body_extracts_system_and_filters_roles() {
+        let mut cfg = make_config(Provider::MiniMax, "https://api.minimaxi.com/anthropic");
+        cfg.model = "MiniMax-M3".into();
+        cfg.auth_method = AuthMethod::OAuth;
+        let messages = vec![
+            json!({"role": "system", "content": "sys inline"}),
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "hello"}),
+        ];
+        let body = anthropic_request_body(&cfg, "TOP SYSTEM", &messages);
+        assert_eq!(body["system"], "TOP SYSTEM");
+        assert_eq!(body["model"], "MiniMax-M3");
+        assert_eq!(body["max_tokens"], 8192);
+        assert!(body.get("response_format").is_none());
+        assert!(body.get("temperature").is_none());
+        let arr = body["messages"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["role"], "user");
+        assert_eq!(arr[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn anthropic_text_parses_blocks_and_models_fallback() {
+        let payload = json!({
+            "content": [
+                {"type": "thinking", "thinking": "internal"},
+                {"type": "text", "text": "{\"text\":\"OK\","},
+                {"type": "text", "text": "\"actions\":[]}"}
+            ]
+        });
+        let text = parse_anthropic_text(&payload).unwrap();
+        assert_eq!(parse_chat_content(&text).unwrap().text, "OK");
+        let empty = json!({"content": [{"type": "thinking", "thinking": "x"}]});
+        assert!(parse_anthropic_text(&empty).is_err());
+
+        let mm_fallback = minimax_fallback_models_result();
+        assert!(mm_fallback.fallback);
+        assert_eq!(mm_fallback.default_model_id.as_deref(), Some("MiniMax-M3"));
+        assert!(mm_fallback.models.iter().any(|m| m.id == "MiniMax-M4"));
+
+        let model_key_entries =
+            parse_models_entries(&json!({"data": [{"model": "MiniMax-M3"}]})).unwrap();
+        assert_eq!(model_key_entries[0].id, "MiniMax-M3");
     }
 }
