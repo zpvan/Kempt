@@ -23,10 +23,29 @@ pub struct AssistantMessage {
     pub id: String,
     pub workspace_id: String,
     pub model_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub role: String,
     pub content: String,
     #[ts(type = "number")]
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(
+    export,
+    export_to = "../../../contracts/generated/",
+    rename_all = "camelCase"
+)]
+pub struct AssistantSession {
+    pub id: String,
+    pub workspace_id: String,
+    pub title: String,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +101,9 @@ pub struct ChatResult {
 pub struct ChatRequest {
     pub workspace_id: String,
     pub model_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub session_id: Option<String>,
     pub message: String,
 }
 
@@ -97,6 +119,7 @@ pub struct ChatResponse {
     pub actions: Vec<AssistantAction>,
     pub model: AssistantModel,
     pub tasks: Vec<Task>,
+    pub session: AssistantSession,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -145,36 +168,100 @@ pub enum ActionEffect {
 
 pub trait ChatRepository: AssistantRepository {
     fn resolve_model_record(&self, id: Option<&str>) -> Result<AssistantModelRecord, AppError>;
+    fn create_session(
+        &self,
+        workspace_id: &str,
+        title: &str,
+        now_ms: i64,
+    ) -> Result<AssistantSession, AppError>;
+    fn get_session(&self, id: &str) -> Result<AssistantSession, AppError>;
+    fn list_sessions(&self, workspace_id: &str) -> Result<Vec<AssistantSession>, AppError>;
+    fn rename_session(&self, id: &str, title: &str) -> Result<AssistantSession, AppError>;
+    fn delete_session(&self, id: &str) -> Result<(), AppError>;
     fn insert_message(&self, message: &AssistantMessage) -> Result<(), AppError>;
-    fn list_messages(&self, workspace_id: &str) -> Result<Vec<AssistantMessage>, AppError>;
+    fn list_messages(&self, session_id: &str) -> Result<Vec<AssistantMessage>, AppError>;
     fn save_assistant_response(
         &self,
         message: &AssistantMessage,
         actions: &[AssistantActionDraft],
     ) -> Result<Vec<AssistantAction>, AppError>;
-    fn list_actions(&self, workspace_id: &str) -> Result<Vec<AssistantAction>, AppError>;
+    fn list_actions(&self, session_id: &str) -> Result<Vec<AssistantAction>, AppError>;
     fn get_action(&self, id: &str) -> Result<AssistantAction, AppError>;
     fn reject_pending_action(&self, id: &str) -> Result<(), AppError>;
     fn execute_pending_action(&self, id: &str, effect: ActionEffect)
         -> Result<Vec<Task>, AppError>;
-    fn clear_messages(&self, workspace_id: &str) -> Result<(), AppError>;
 }
 
 impl<R: ChatRepository> AppService<R> {
-    pub fn list_messages(&self, workspace_id: &str) -> Result<Vec<AssistantMessage>, AppError> {
+    pub fn list_sessions(&self, workspace_id: &str) -> Result<Vec<AssistantSession>, AppError> {
         self.validate_workspace(workspace_id)?;
-        self.repository.list_messages(workspace_id)
+        self.repository.list_sessions(workspace_id)
     }
 
-    pub fn list_actions(&self, workspace_id: &str) -> Result<Vec<AssistantAction>, AppError> {
+    pub fn rename_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        title: &str,
+    ) -> Result<AssistantSession, AppError> {
         self.validate_workspace(workspace_id)?;
-        self.repository.list_actions(workspace_id)
+        self.require_session(workspace_id, session_id)?;
+        let trimmed = title.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 60 {
+            return Err(AppError::Validation(
+                "Session title must contain 1 to 60 characters".into(),
+            ));
+        }
+        self.repository.rename_session(session_id, trimmed)
     }
 
-    pub fn clear_messages(&self, workspace_id: &str) -> Result<SuccessResult, AppError> {
+    pub fn delete_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<SuccessResult, AppError> {
         self.validate_workspace(workspace_id)?;
-        self.repository.clear_messages(workspace_id)?;
+        self.require_session(workspace_id, session_id)?;
+        self.repository.delete_session(session_id)?;
         Ok(SuccessResult { success: true })
+    }
+
+    pub fn list_messages(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Vec<AssistantMessage>, AppError> {
+        self.validate_workspace(workspace_id)?;
+        let Some(sid) = session_id else {
+            return Ok(Vec::new());
+        };
+        self.require_session(workspace_id, sid)?;
+        self.repository.list_messages(sid)
+    }
+
+    pub fn list_actions(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Vec<AssistantAction>, AppError> {
+        self.validate_workspace(workspace_id)?;
+        let Some(sid) = session_id else {
+            return Ok(Vec::new());
+        };
+        self.require_session(workspace_id, sid)?;
+        self.repository.list_actions(sid)
+    }
+
+    fn require_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<AssistantSession, AppError> {
+        let session = self.repository.get_session(session_id)?;
+        if session.workspace_id != workspace_id {
+            return Err(AppError::NotFound("Assistant session not found".into()));
+        }
+        Ok(session)
     }
 
     pub async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, AppError> {
@@ -185,10 +272,36 @@ impl<R: ChatRepository> AppService<R> {
                 "Chat message must contain 1 to 4000 characters".into(),
             ));
         }
+        let (validated_session, history) = match request.session_id.as_deref() {
+            Some(sid) => (
+                Some(self.require_session(&request.workspace_id, sid)?),
+                self.repository.list_messages(sid)?,
+            ),
+            None => (None, Vec::new()),
+        };
         let record = self
             .repository
             .resolve_model_record(request.model_id.as_deref())?;
-        let history = self.repository.list_messages(&request.workspace_id)?;
+        let api_key = self
+            .resolve_credential(
+                record.model.provider,
+                record.model.auth_method,
+                Some(&record),
+                None,
+                None,
+            )
+            .await?;
+        let session = match validated_session {
+            Some(session) => session,
+            None => {
+                let title = derive_session_title(text);
+                self.repository.create_session(
+                    &request.workspace_id,
+                    &title,
+                    Utc::now().timestamp_millis(),
+                )?
+            }
+        };
         let mut context = ChatContext {
             workspace_id: request.workspace_id.clone(),
             messages: history[history.len().saturating_sub(12)..].to_vec(),
@@ -199,7 +312,6 @@ impl<R: ChatRepository> AppService<R> {
                 .take(100)
                 .collect(),
         };
-        let api_key = self.resolve_credential(record.model.provider, record.model.auth_method, Some(&record), None, None).await?;
         let user_message = AssistantMessage {
             id: Uuid::new_v4().to_string(),
             workspace_id: request.workspace_id.clone(),
@@ -207,6 +319,7 @@ impl<R: ChatRepository> AppService<R> {
             role: "user".into(),
             content: text.into(),
             created_at: Utc::now().timestamp_millis(),
+            session_id: Some(session.id.clone()),
         };
         self.repository.insert_message(&user_message)?;
         context.messages.push(user_message);
@@ -221,18 +334,20 @@ impl<R: ChatRepository> AppService<R> {
             role: "assistant".into(),
             content: result.text.clone(),
             created_at: Utc::now().timestamp_millis(),
+            session_id: Some(session.id.clone()),
         };
         let actions = self
             .repository
             .save_assistant_response(&assistant_message, &result.actions)?;
+        let session = self.repository.get_session(&session.id)?;
         Ok(ChatResponse {
             text: result.text,
             actions,
             model: record.model,
             tasks: self.repository.list_tasks(&request.workspace_id, false)?,
+            session,
         })
     }
-
     pub fn reject_action(&self, id: &str) -> Result<SuccessResult, AppError> {
         self.repository.reject_pending_action(id)?;
         Ok(SuccessResult { success: true })
@@ -373,4 +488,13 @@ fn required_string<'a>(payload: &'a Value, key: &str) -> Result<&'a str, AppErro
 
 fn optional_string(payload: &Value, key: &str) -> Option<String> {
     payload.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn derive_session_title(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= 24 {
+        trimmed.to_string()
+    } else {
+        format!("{}…", trimmed.chars().take(24).collect::<String>())
+    }
 }

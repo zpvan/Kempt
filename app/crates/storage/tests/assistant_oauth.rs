@@ -232,12 +232,13 @@ async fn failed_refresh_prompts_sign_in_without_sending_request() {
         .chat(ChatRequest {
             workspace_id: "admin".into(),
             model_id: Some(model_id),
+            session_id: None,
             message: "hello".into(),
         })
         .await
         .unwrap_err();
     assert!(err.to_string().contains("sign in with Kimi"));
-    assert!(fixture.service.list_messages("admin").unwrap().is_empty());
+    assert!(fixture.service.list_sessions("admin").unwrap().is_empty());
     assert_eq!(fixture.provider.model_calls().len(), calls_before);
 }
 #[tokio::test]
@@ -269,6 +270,7 @@ async fn legacy_kimi_record_requires_credential_then_upgrades_secret_ref() {
         .chat(ChatRequest {
             workspace_id: "admin".into(),
             model_id: Some("legacy-kimi".into()),
+            session_id: None,
             message: "hi".into(),
         })
         .await

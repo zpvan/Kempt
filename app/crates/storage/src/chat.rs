@@ -6,7 +6,10 @@ use crate::{
 use chrono::Utc;
 use kempt_core::{
     assistant::{AssistantModelRecord, AssistantRepository},
-    chat::{ActionEffect, AssistantAction, AssistantActionDraft, AssistantMessage, ChatRepository},
+    chat::{
+        ActionEffect, AssistantAction, AssistantActionDraft, AssistantMessage, AssistantSession,
+        ChatRepository,
+    },
     error::AppError,
     model::{Task, WorkLog},
     repository::TaskRepository,
@@ -14,6 +17,9 @@ use kempt_core::{
 use rusqlite::{params, OptionalExtension, Row, Transaction};
 use serde_json::Value;
 use uuid::Uuid;
+
+const SESSION_COLS: &str = "id, workspace_id, title, created_at, updated_at";
+const MESSAGE_COLS: &str = "id, workspace_id, model_id, role, content, created_at, session_id";
 
 impl ChatRepository for SqliteRepository {
     fn resolve_model_record(&self, id: Option<&str>) -> Result<AssistantModelRecord, AppError> {
@@ -27,30 +33,97 @@ impl ChatRepository for SqliteRepository {
         ).optional().map_err(storage_error)?.ok_or_else(|| AppError::NotFound("No assistant model is configured".into()))
     }
 
-    fn insert_message(&self, message: &AssistantMessage) -> Result<(), AppError> {
+    fn create_session(
+        &self,
+        workspace_id: &str,
+        title: &str,
+        now_ms: i64,
+    ) -> Result<AssistantSession, AppError> {
+        let id = Uuid::new_v4().to_string();
         self.database().conn().execute(
-            "INSERT INTO assistant_messages (id, workspace_id, model_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![message.id, message.workspace_id, message.model_id, message.role, message.content, message.created_at],
+            "INSERT INTO assistant_sessions (id, workspace_id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, workspace_id, title, now_ms, now_ms],
         ).map_err(storage_error)?;
+        self.get_session(&id)
+    }
+
+    fn get_session(&self, id: &str) -> Result<AssistantSession, AppError> {
+        let sql = format!("SELECT {SESSION_COLS} FROM assistant_sessions WHERE id = ?1");
+        self.database()
+            .conn()
+            .query_row(&sql, [id], row_to_session)
+            .optional()
+            .map_err(storage_error)?
+            .ok_or_else(|| AppError::NotFound("Assistant session not found".into()))
+    }
+
+    fn list_sessions(&self, workspace_id: &str) -> Result<Vec<AssistantSession>, AppError> {
+        let sql = format!(
+            "SELECT {SESSION_COLS} FROM assistant_sessions WHERE workspace_id = ?1 ORDER BY updated_at DESC, created_at DESC"
+        );
+        let conn = self.database().conn();
+        let mut stmt = conn.prepare(&sql).map_err(storage_error)?;
+        let rows = stmt
+            .query_map([workspace_id], row_to_session)
+            .map_err(storage_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_error)
+    }
+
+    fn rename_session(&self, id: &str, title: &str) -> Result<AssistantSession, AppError> {
+        let changed = self.database().conn().execute(
+            "UPDATE assistant_sessions SET title = ?2 WHERE id = ?1",
+            params![id, title],
+        ).map_err(storage_error)?;
+        if changed == 0 {
+            return Err(AppError::NotFound("Assistant session not found".into()));
+        }
+        self.get_session(id)
+    }
+
+    fn delete_session(&self, id: &str) -> Result<(), AppError> {
+        {
+            let mut conn = self.database().conn();
+            let tx = conn.transaction().map_err(storage_error)?;
+            let exists: Option<String> = tx
+                .query_row("SELECT id FROM assistant_sessions WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(storage_error)?;
+            if exists.is_none() {
+                return Err(AppError::NotFound("Assistant session not found".into()));
+            }
+            tx.execute(
+                "DELETE FROM assistant_actions WHERE message_id IN (SELECT id FROM assistant_messages WHERE session_id = ?1)",
+                [id],
+            ).map_err(storage_error)?;
+            tx.execute(
+                "DELETE FROM assistant_messages WHERE session_id = ?1",
+                [id],
+            ).map_err(storage_error)?;
+            tx.execute("DELETE FROM assistant_sessions WHERE id = ?1", [id])
+                .map_err(storage_error)?;
+            tx.commit().map_err(storage_error)?;
+        }
         Ok(())
     }
 
-    fn list_messages(&self, workspace_id: &str) -> Result<Vec<AssistantMessage>, AppError> {
+    fn insert_message(&self, message: &AssistantMessage) -> Result<(), AppError> {
+        let mut conn = self.database().conn();
+        let tx = conn.transaction().map_err(storage_error)?;
+        insert_message_tx(&tx, message)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(())
+    }
+
+    fn list_messages(&self, session_id: &str) -> Result<Vec<AssistantMessage>, AppError> {
+        let sql = format!(
+            "SELECT {MESSAGE_COLS} FROM assistant_messages WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 50"
+        );
         let conn = self.database().conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, workspace_id, model_id, role, content, created_at FROM assistant_messages WHERE workspace_id = ?1 ORDER BY created_at DESC LIMIT 50",
-        ).map_err(storage_error)?;
+        let mut stmt = conn.prepare(&sql).map_err(storage_error)?;
         let mut messages = stmt
-            .query_map([workspace_id], |row| {
-                Ok(AssistantMessage {
-                    id: row.get(0)?,
-                    workspace_id: row.get(1)?,
-                    model_id: row.get(2)?,
-                    role: row.get(3)?,
-                    content: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            })
+            .query_map([session_id], row_to_message)
             .map_err(storage_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(storage_error)?;
@@ -67,10 +140,7 @@ impl ChatRepository for SqliteRepository {
         {
             let mut conn = self.database().conn();
             let tx = conn.transaction().map_err(storage_error)?;
-            tx.execute(
-                "INSERT INTO assistant_messages (id, workspace_id, model_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![message.id, message.workspace_id, message.model_id, message.role, message.content, message.created_at],
-            ).map_err(storage_error)?;
+            insert_message_tx(&tx, message)?;
             for draft in actions {
                 let action = AssistantAction {
                     id: Uuid::new_v4().to_string(),
@@ -94,13 +164,13 @@ impl ChatRepository for SqliteRepository {
         Ok(saved)
     }
 
-    fn list_actions(&self, workspace_id: &str) -> Result<Vec<AssistantAction>, AppError> {
+    fn list_actions(&self, session_id: &str) -> Result<Vec<AssistantAction>, AppError> {
         let conn = self.database().conn();
         let mut stmt = conn.prepare(
-            "SELECT id, message_id, workspace_id, action, payload, summary, status, created_at, decided_at FROM assistant_actions WHERE workspace_id = ?1 ORDER BY created_at DESC LIMIT 50",
+            "SELECT a.id, a.message_id, a.workspace_id, a.action, a.payload, a.summary, a.status, a.created_at, a.decided_at FROM assistant_actions a JOIN assistant_messages m ON m.id = a.message_id WHERE m.session_id = ?1 ORDER BY a.created_at DESC LIMIT 50",
         ).map_err(storage_error)?;
         let actions = stmt
-            .query_map([workspace_id], row_to_action)
+            .query_map([session_id], row_to_action)
             .map_err(storage_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(storage_error)?;
@@ -159,17 +229,6 @@ impl ChatRepository for SqliteRepository {
             tx.commit().map_err(storage_error)?;
         }
         self.list_tasks(&workspace_id, false)
-    }
-
-    fn clear_messages(&self, workspace_id: &str) -> Result<(), AppError> {
-        self.database()
-            .conn()
-            .execute(
-                "DELETE FROM assistant_messages WHERE workspace_id = ?1",
-                [workspace_id],
-            )
-            .map_err(storage_error)?;
-        Ok(())
     }
 }
 
@@ -302,4 +361,40 @@ fn effect_workspace(effect: &ActionEffect) -> &str {
 
 fn storage_error(error: rusqlite::Error) -> AppError {
     AppError::Storage(error.to_string())
+}
+
+fn insert_message_tx(tx: &Transaction<'_>, message: &AssistantMessage) -> Result<(), AppError> {
+    tx.execute(
+        "INSERT INTO assistant_messages (id, workspace_id, model_id, role, content, created_at, session_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![message.id, message.workspace_id, message.model_id, message.role, message.content, message.created_at, message.session_id],
+    ).map_err(storage_error)?;
+    if let Some(sid) = message.session_id.as_deref() {
+        tx.execute(
+            "UPDATE assistant_sessions SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
+            params![sid, message.created_at],
+        ).map_err(storage_error)?;
+    }
+    Ok(())
+}
+
+fn row_to_session(row: &Row<'_>) -> rusqlite::Result<AssistantSession> {
+    Ok(AssistantSession {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        title: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+    })
+}
+
+fn row_to_message(row: &Row<'_>) -> rusqlite::Result<AssistantMessage> {
+    Ok(AssistantMessage {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        model_id: row.get(2)?,
+        role: row.get(3)?,
+        content: row.get(4)?,
+        created_at: row.get(5)?,
+        session_id: row.get(6)?,
+    })
 }

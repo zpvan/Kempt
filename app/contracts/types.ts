@@ -16,3 +16,4 @@ export type { OAuthPollResponse } from "./generated/OAuthPollResponse";
 export type { OAuthPollStatus } from "./generated/OAuthPollStatus";
 export type { OAuthStartRequest } from "./generated/OAuthStartRequest";
 export type { OAuthStartResponse } from "./generated/OAuthStartResponse";
+export type { AssistantSession } from "./generated/AssistantSession";

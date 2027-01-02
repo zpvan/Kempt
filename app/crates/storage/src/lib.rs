@@ -52,12 +52,12 @@ impl Database {
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| AppError::Storage(e.to_string()))?;
-        if !(0..=3).contains(&version) {
+        if !(0..=4).contains(&version) {
             return Err(AppError::Storage(format!(
                 "Unsupported database schema version: {version}"
             )));
         }
-        if (version == 0 && self.existed_before_open) || version == 1 || version == 2 {
+        if (version == 0 && self.existed_before_open) || (1..=3).contains(&version) {
             self.backup_to()?;
         }
         let mut conn = self.conn();
@@ -78,6 +78,12 @@ impl Database {
             tx.execute_batch(include_str!("../../../migrations/0003_assistant_auth_method.sql"))
                 .map_err(|e| AppError::Storage(e.to_string()))?;
             tx.pragma_update(None, "user_version", 3)
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+        }
+        if version <= 3 {
+            tx.execute_batch(include_str!("../../../migrations/0004_assistant_sessions.sql"))
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+            tx.pragma_update(None, "user_version", 4)
                 .map_err(|e| AppError::Storage(e.to_string()))?;
         }
         tx.commit().map_err(|e| AppError::Storage(e.to_string()))?;
@@ -145,7 +151,7 @@ mod tests {
             let conn = second.conn();
             conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap()
         };
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
 
         let mode: String = {
             let conn = second.conn();
@@ -196,6 +202,7 @@ mod tests {
             "task_checklist_items",
             "assistant_models",
             "assistant_messages",
+            "assistant_sessions",
             "assistant_actions",
             "diary_entries",
         ] {
@@ -214,7 +221,7 @@ mod tests {
                 .conn()
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            3
+            4
         );
     }
 
@@ -245,7 +252,7 @@ mod tests {
                 .conn()
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            3
+            4
         );
         assert_eq!(
             second
@@ -322,4 +329,62 @@ mod tests {
             assert!(!dir.path().join("backups").exists());
         }
     }
+
+    #[test]
+    fn migrates_v3_database_to_v4_with_legacy_sessions_and_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kempt.db");
+        let first = Database::open(&path).unwrap();
+        {
+            let conn = first.conn();
+            conn.execute_batch(include_str!("../../../migrations/0001_init.sql")).unwrap();
+            conn.execute_batch(include_str!("../../../migrations/0002_diaries.sql")).unwrap();
+            conn.execute_batch(include_str!("../../../migrations/0003_assistant_auth_method.sql")).unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+            conn.execute(
+                "INSERT INTO assistant_messages (id, workspace_id, model_id, role, content, created_at) VALUES ('m1', 'admin', NULL, 'user', 'first', 1000)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO assistant_messages (id, workspace_id, model_id, role, content, created_at) VALUES ('m2', 'admin', NULL, 'assistant', 'second', 2000)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO assistant_messages (id, workspace_id, model_id, role, content, created_at) VALUES ('m3', 'admin', NULL, 'user', 'third', 2500)",
+                [],
+            ).unwrap();
+        }
+        drop(first);
+
+        let second = Database::open(&path).unwrap();
+        second.migrate().unwrap();
+        second.migrate().unwrap();
+        {
+            let conn = second.conn();
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(version, 4);
+            let s1: (String, String, i64, i64) = conn.query_row(
+                "SELECT id, title, created_at, updated_at FROM assistant_sessions WHERE workspace_id = 'admin'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).unwrap();
+            assert_eq!(s1.0, "legacy-session-admin");
+            assert_eq!(s1.1, "历史会话");
+            assert_eq!(s1.2, 1000);
+            assert_eq!(s1.3, 2500);
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM assistant_sessions", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 1);
+            let null_sid: i64 = conn.query_row("SELECT COUNT(*) FROM assistant_messages WHERE session_id IS NULL", [], |r| r.get(0)).unwrap();
+            assert_eq!(null_sid, 0);
+            let linked: i64 = conn.query_row("SELECT COUNT(*) FROM assistant_messages WHERE session_id = 'legacy-session-admin'", [], |r| r.get(0)).unwrap();
+            assert_eq!(linked, 3);
+        }
+        let backup_dir = dir.path().join("backups");
+        let backups: Vec<_> = fs::read_dir(&backup_dir).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(backups.len(), 1);
+        let backup_conn = rusqlite::Connection::open(backups[0].path()).unwrap();
+        let bver: i64 = backup_conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(bver, 3);
+    }
+
 }

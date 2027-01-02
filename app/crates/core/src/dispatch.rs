@@ -123,6 +123,30 @@ struct WorkspaceRequest {
     workspace_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatSessionQuery {
+    workspace_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameSessionPayload {
+    workspace_id: String,
+    session_id: String,
+    title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteSessionPayload {
+    workspace_id: String,
+    session_id: String,
+}
+
+
 pub async fn dispatch<R>(
     service: &AppService<R>,
     method: &str,
@@ -238,16 +262,31 @@ where
                 .available_models(parse::<AvailableModelsRequest>(payload)?)
                 .await?,
         ),
+        "assistant.sessions.list" => {
+            let input = parse::<WorkspaceRequest>(payload)?;
+            output(service.list_sessions(&input.workspace_id)?)
+        }
+        "assistant.sessions.rename" => {
+            let input = parse::<RenameSessionPayload>(payload)?;
+            output(service.rename_session(
+                &input.workspace_id,
+                &input.session_id,
+                &input.title,
+            )?)
+        }
+        "assistant.sessions.delete" => {
+            let input = parse::<DeleteSessionPayload>(payload)?;
+            output(service.delete_session(&input.workspace_id, &input.session_id)?)
+        }
         "assistant.chat.history" => {
-            output(service.list_messages(&parse::<WorkspaceRequest>(payload)?.workspace_id)?)
+            let input = parse::<ChatSessionQuery>(payload)?;
+            output(service.list_messages(&input.workspace_id, input.session_id.as_deref())?)
         }
         "assistant.chat.actions" => {
-            output(service.list_actions(&parse::<WorkspaceRequest>(payload)?.workspace_id)?)
+            let input = parse::<ChatSessionQuery>(payload)?;
+            output(service.list_actions(&input.workspace_id, input.session_id.as_deref())?)
         }
         "assistant.chat.chat" => output(service.chat(parse::<ChatRequest>(payload)?).await?),
-        "assistant.chat.clear" => {
-            output(service.clear_messages(&parse::<WorkspaceRequest>(payload)?.workspace_id)?)
-        }
         "assistant.chat.executeAction" => {
             let tasks = service.execute_action(&parse::<Id>(payload)?.id)?;
             output(ActionResult {

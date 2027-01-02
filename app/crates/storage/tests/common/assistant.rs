@@ -69,15 +69,19 @@ impl AssistantFixture {
                 summary: "Create a task".into(),
             }],
         });
-        self.service
+        let res = self.service
             .chat(ChatRequest {
                 workspace_id: "admin".into(),
                 model_id: None,
+                session_id: None,
                 message: "Create".into(),
             })
             .await
             .unwrap();
-        self.service.list_actions("admin").unwrap().remove(0)
+        self.service
+            .list_actions("admin", Some(&res.session.id))
+            .unwrap()
+            .remove(0)
     }
 }
 
@@ -228,9 +232,19 @@ pub struct MockProviderCatalog {
     model_ids: Mutex<Vec<String>>,
     fail_models: Mutex<bool>,
     calls: Mutex<Vec<(String, Option<String>)>>,
+    context_history: Mutex<Vec<Vec<String>>>,
 }
 
 impl MockProviderCatalog {
+    pub fn last_context_texts(&self) -> Vec<String> {
+        self.context_history
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn push_chat(&self, result: ChatResult) {
         self.chats.lock().unwrap().push(result);
     }
@@ -281,13 +295,16 @@ impl ProviderCatalog for MockProviderCatalog {
         &self,
         _config: &AssistantModel,
         api_key: Option<&str>,
-        _context: ChatContext,
+        context: ChatContext,
     ) -> Result<ChatResult, AppError> {
         if api_key.map(str::is_empty).unwrap_or(true) {
             return Err(AppError::SecretStore(
                 "Mock provider credential is required".into(),
             ));
         }
+        self.context_history.lock().unwrap().push(
+            context.messages.iter().map(|m| m.content.clone()).collect(),
+        );
         self.chats
             .lock()
             .unwrap()
