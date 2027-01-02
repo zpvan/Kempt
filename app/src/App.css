@@ -625,6 +625,29 @@ body { transition: background-color .22s ease, color .22s ease; }
 :root[data-theme="dark"] .assistant-composer textarea,
 :root[data-theme="dark"] .model-form input { background: oklch(0.31 0.022 255 / 72%); }
 :root[data-theme="dark"] .chat-bubble { background: oklch(0.33 0.025 255 / 75%); border-color: oklch(1 0 0 / 7%); }
+.assistant-session-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 14px 0; }
+.session-title { min-width: 0; flex: 1; overflow: hidden; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.session-bar-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.session-bar-actions .icon-button.active, .session-bar-actions .icon-button.active { color: var(--blue-deep); background: oklch(0.92 0.035 255 / 70%); }
+.session-popover { position: absolute; top: 138px; left: 10px; right: 10px; bottom: 10px; z-index: 30; display: flex; flex-direction: column; padding: 12px; border: 1px solid var(--hairline); border-radius: 18px; background: var(--glass-strong); color: var(--ink); box-shadow: 0 18px 48px oklch(0.2 0.04 255 / 22%); }
+.session-popover-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; color: var(--ink); font-size: 13px; }
+.session-popover-actions { display: flex; align-items: center; gap: 4px; }
+.session-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+.session-row { display: flex; align-items: center; gap: 4px; padding: 5px 6px; border-radius: 11px; border: 1px solid transparent; background: transparent; color: var(--ink); }
+.session-row.active { background: oklch(0.92 0.035 255 / 55%); border-color: var(--hairline); }
+.session-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 3px 4px; border: 0; background: transparent; color: var(--ink); text-align: left; }
+.session-row-main span { max-width: 100%; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.session-row-main small { color: var(--muted); font-size: 9px; }
+.session-row-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.session-row-inline { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; padding: 4px; font-size: 11px; color: var(--ink); }
+.session-row-inline input { width: 100%; min-height: 32px; padding: 5px 8px; border: 1px solid var(--hairline); border-radius: 8px; background: oklch(1 0 0 / 62%); color: var(--ink); font-size: 12px; }
+.session-inline-buttons { display: flex; justify-content: flex-end; gap: 6px; }
+.session-inline-buttons button { border: 0; border-radius: 7px; padding: 3px 8px; background: transparent; color: var(--muted); font-size: 11px; }
+.session-inline-buttons button:hover { background: oklch(0.92 0.035 255 / 55%); color: var(--ink); }
+.session-inline-buttons .text-danger { color: var(--red); }
+:root[data-theme="dark"] .session-popover { background: oklch(0.25 0.022 255 / 98%); border-color: oklch(1 0 0 / 10%); }
+:root[data-theme="dark"] .session-row.active { background: oklch(0.33 0.03 255 / 65%); }
+:root[data-theme="dark"] .session-row-inline input { background: oklch(0.31 0.022 255 / 72%); }
 :root[data-theme="dark"] .model-row { background: oklch(0.30 0.022 255 / 55%); }
 @keyframes assistant-dot { from { opacity: .25; } to { opacity: 1; } }
 @media (max-width: 1100px) { .assistant-button span { display: none; } .assistant-button { width: 44px; padding: 0; justify-content: center; } }
