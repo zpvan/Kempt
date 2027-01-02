@@ -33,7 +33,7 @@ async fn provider_failure_preserves_tasks_and_user_history() {
     let fixture = AssistantFixture::new();
     fixture
         .service
-        .save_model(sample_model(), Some("secret-value".into()))
+        .save_model(sample_model(), Some("secret-value".into()), None)
         .await
         .unwrap();
     assert!(fixture

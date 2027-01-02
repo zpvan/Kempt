@@ -159,10 +159,9 @@ impl<R: AssistantRepository> AppService<R> {
             .as_deref()
             .map(|id| self.repository.get_model_record(id))
             .transpose()?;
-        let config = if let Some(record) = &existing {
-            record.model.clone()
-        } else {
-            AssistantModel {
+        let mut config = match &existing {
+            Some(record) => record.model.clone(),
+            None => AssistantModel {
                 id: "draft".into(),
                 provider: request.provider,
                 name: "Draft".into(),
@@ -171,10 +170,33 @@ impl<R: AssistantRepository> AppService<R> {
                 is_default: false,
                 auth_method: request.auth_method.unwrap_or_default(),
                 created_at: Utc::now().to_rfc3339(),
-            }
+            },
         };
+        config.provider = request.provider;
+        if let Some(base_url) = request
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            config.base_url = base_url.to_string();
+        }
+        if let Some(method) = request.auth_method {
+            config.auth_method = method;
+        }
+        if config.provider != Provider::Kimi {
+            config.auth_method = AuthMethod::ApiKey;
+        }
         validate_provider_url(config.provider, &config.base_url)?;
-        let api_key = self.resolve_api_key(existing.as_ref(), request.api_key.as_deref())?;
+        let api_key = self
+            .resolve_credential(
+                config.provider,
+                config.auth_method,
+                existing.as_ref(),
+                request.api_key.as_deref(),
+                request.oauth_session_id.as_deref(),
+            )
+            .await?;
         self.catalog()?
             .available_models(&config, api_key.as_deref())
             .await
@@ -184,14 +206,18 @@ impl<R: AssistantRepository> AppService<R> {
         &self,
         draft: AssistantModelDraft,
         api_key: Option<String>,
+        oauth_session_id: Option<String>,
     ) -> Result<Vec<AssistantModel>, AppError> {
         let name = draft.name.trim();
         let model_name = draft.model.trim();
         if name.is_empty() || name.len() > 100 || model_name.is_empty() || model_name.len() > 200 {
-            return Err(AppError::Validation(
-                "Invalid model name or model ID".into(),
-            ));
+            return Err(AppError::Validation("Invalid model name or model ID".into()));
         }
+        let auth_method = if draft.provider == Provider::Kimi {
+            draft.auth_method
+        } else {
+            AuthMethod::ApiKey
+        };
         validate_provider_url(draft.provider, &draft.base_url)?;
         if let Some(key) = api_key.as_deref() {
             if key.trim().len() < 10 || key.trim().len() > 500 {
@@ -211,20 +237,14 @@ impl<R: AssistantRepository> AppService<R> {
         let secret_ref = existing
             .as_ref()
             .map(|record| record.secret_ref.clone())
-            .unwrap_or_else(|| {
-                if draft.provider == Provider::MiniMax {
-                    format!("assistant-model/{}", Uuid::new_v4())
-                } else {
-                    String::new()
-                }
-            });
+            .filter(|reference| !reference.is_empty())
+            .unwrap_or_else(|| format!("assistant-model/{}", Uuid::new_v4()));
         let model = AssistantModel {
             id,
             provider: draft.provider,
             name: name.into(),
             base_url: draft.base_url,
             model: model_name.into(),
-            auth_method: if draft.provider == Provider::Kimi { draft.auth_method } else { AuthMethod::ApiKey },
             is_default: existing
                 .as_ref()
                 .map(|record| record.model.is_default)
@@ -233,24 +253,67 @@ impl<R: AssistantRepository> AppService<R> {
                 .as_ref()
                 .map(|record| record.model.created_at.clone())
                 .unwrap_or_else(|| Utc::now().to_rfc3339()),
+            auth_method,
         };
-        let resolved_key = self.resolve_api_key(existing.as_ref(), api_key.as_deref())?;
-        let available = self
-            .catalog()?
-            .available_models(&model, resolved_key.as_deref())
-            .await?;
-        if !available.models.iter().any(|item| item.id == model.model) {
-            return Err(AppError::Validation(
-                "Selected model is not available".into(),
-            ));
-        }
-        if draft.provider == Provider::MiniMax {
-            let key = resolved_key
-                .ok_or_else(|| AppError::SecretStore("MiniMax API key is required".into()))?;
+
+        if auth_method == AuthMethod::ApiKey {
+            let missing = match draft.provider {
+                Provider::MiniMax => "MiniMax API key is required",
+                Provider::Kimi => "Kimi API key is required",
+            };
+            let key = self
+                .resolve_credential(
+                    draft.provider,
+                    auth_method,
+                    existing.as_ref(),
+                    api_key.as_deref(),
+                    None,
+                )
+                .await?
+                .ok_or_else(|| AppError::SecretStore(missing.to_string()))?;
+            self.check_model_available(&model, &key, model.provider == Provider::MiniMax)
+                .await?;
             self.secrets()?.set(&secret_ref, &key)?;
+        } else {
+            let token = self
+                .resolve_oauth_token(oauth_session_id.as_deref(), existing.as_ref())
+                .await?;
+            self.check_model_available(&model, &token.access_token, false)
+                .await?;
+            let encoded =
+                serde_json::to_string(&token).map_err(|e| AppError::SecretStore(e.to_string()))?;
+            self.secrets()?.set(&secret_ref, &encoded)?;
+            if let Some(sid) = oauth_session_id.as_deref() {
+                self.lock_oauth_sessions()?.remove(sid);
+            }
         }
         self.repository
             .save_model_record(&AssistantModelRecord { model, secret_ref })
+    }
+
+    async fn check_model_available(
+        &self,
+        model: &AssistantModel,
+        key: &str,
+        strict: bool,
+    ) -> Result<(), AppError> {
+        let result = self.catalog()?.available_models(model, Some(key)).await;
+        let list = match result {
+            Ok(list) => list,
+            Err(err) if strict => return Err(err),
+            Err(_) => return Ok(()),
+        };
+        if strict {
+            if !list.models.iter().any(|item| item.id == model.model) {
+                return Err(AppError::Validation("Selected model is not available".into()));
+            }
+        } else if !list.fallback
+            && !list.models.is_empty()
+            && !list.models.iter().any(|item| item.id == model.model)
+        {
+            return Err(AppError::Validation("Selected model is not available".into()));
+        }
+        Ok(())
     }
 
     pub fn set_default_model(&self, id: &str) -> Result<Vec<AssistantModel>, AppError> {
@@ -266,23 +329,34 @@ impl<R: AssistantRepository> AppService<R> {
         Ok(models)
     }
 
-    pub(crate) fn resolve_api_key(
+    pub(crate) async fn resolve_credential(
         &self,
+        provider: Provider,
+        auth_method: AuthMethod,
         existing: Option<&AssistantModelRecord>,
-        supplied: Option<&str>,
+        supplied_key: Option<&str>,
+        oauth_session_id: Option<&str>,
     ) -> Result<Option<String>, AppError> {
-        if let Some(key) = supplied {
-            return Ok(Some(key.trim().to_string()));
+        if provider == Provider::Kimi && auth_method == AuthMethod::OAuth {
+            return self
+                .resolve_oauth_token(oauth_session_id, existing)
+                .await
+                .map(|token| Some(token.access_token));
+        }
+        if let Some(key) = supplied_key.map(str::trim).filter(|value| !value.is_empty()) {
+            return Ok(Some(key.to_string()));
         }
         if let Some(record) = existing {
-            if !record.secret_ref.is_empty() {
+            let secret_is_api_key = provider != Provider::Kimi
+                || record.model.auth_method == AuthMethod::ApiKey;
+            if !record.secret_ref.is_empty() && secret_is_api_key {
                 return self.secrets()?.get(&record.secret_ref).map(Some);
             }
         }
         Ok(None)
     }
 
-    fn secrets(&self) -> Result<&dyn crate::secrets::SecretStore, AppError> {
+    pub(crate) fn secrets(&self) -> Result<&dyn crate::secrets::SecretStore, AppError> {
         self.secrets
             .as_deref()
             .ok_or_else(|| AppError::SecretStore("Secret store is not configured".into()))

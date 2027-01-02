@@ -3,6 +3,7 @@ use crate::{
     backup::{BackupRepository, FullBackup},
     chat::{ActionResult, ChatRepository, ChatRequest},
     diary::DiaryUpsertInput,
+    oauth::{KimiOAuthPollRequest, KimiOAuthStartRequest},
     error::AppError,
     model::{Status, Task, WorkLog},
     repository::DiaryRepository,
@@ -112,6 +113,8 @@ struct SaveModelRequest {
     #[serde(flatten)]
     model: AssistantModelDraft,
     api_key: Option<String>,
+    #[serde(default)]
+    oauth_session_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -209,8 +212,23 @@ where
         "assistant.models.list" => output(service.list_models()?),
         "assistant.models.save" => {
             let input = parse::<SaveModelRequest>(payload)?;
-            output(service.save_model(input.model, input.api_key).await?)
+            output(
+                service
+                    .save_model(input.model, input.api_key, input.oauth_session_id)
+                    .await?,
+            )
         }
+        "assistant.kimi.oauth.start" => output(
+            service
+                .start_kimi_oauth(parse::<KimiOAuthStartRequest>(payload)?)
+                .await?,
+        ),
+        "assistant.kimi.oauth.poll" => output(
+            service
+                .poll_kimi_oauth(&parse::<KimiOAuthPollRequest>(payload)?.session_id)
+                .await?,
+        ),
+
         "assistant.models.delete" => output(service.delete_model(&parse::<Id>(payload)?.id)?),
         "assistant.models.setDefault" => {
             output(service.set_default_model(&parse::<Id>(payload)?.id)?)

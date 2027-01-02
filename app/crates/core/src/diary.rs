@@ -323,6 +323,8 @@ mod service_tests {
             repository: Arc::new(MemoryRepo::default()),
             secrets: None,
             catalog: None,
+            oauth_client: Arc::new(crate::oauth::ReqwestKimiOAuthClient::new()),
+            oauth_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 

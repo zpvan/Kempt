@@ -11,3 +11,7 @@ export type { Priority } from "./generated/Priority";
 export type { Status } from "./generated/Status";
 export type { Task } from "./generated/Task";
 export type { WorkLog } from "./generated/WorkLog";
+export type { KimiOAuthPollStatus } from "./generated/KimiOAuthPollStatus";
+export type { KimiOAuthPollResponse } from "./generated/KimiOAuthPollResponse";
+export type { KimiOAuthStartRequest } from "./generated/KimiOAuthStartRequest";
+export type { KimiOAuthStartResponse } from "./generated/KimiOAuthStartResponse";

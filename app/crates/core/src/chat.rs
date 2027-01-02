@@ -199,7 +199,7 @@ impl<R: ChatRepository> AppService<R> {
                 .take(100)
                 .collect(),
         };
-        let api_key = self.resolve_api_key(Some(&record), None)?;
+        let api_key = self.resolve_credential(record.model.provider, record.model.auth_method, Some(&record), None, None).await?;
         let user_message = AssistantMessage {
             id: Uuid::new_v4().to_string(),
             workspace_id: request.workspace_id.clone(),

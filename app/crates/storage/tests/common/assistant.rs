@@ -2,47 +2,59 @@
 
 use kempt_core::{
     assistant::{
-        AssistantModel, AssistantModelDraft, AuthMethod, AvailableModel, AvailableModelsResult, Provider,
-        ProviderCatalog,
+        AssistantModel, AssistantModelDraft, AuthMethod, AvailableModel, AvailableModelsResult,
+        Provider, ProviderCatalog,
     },
     chat::{AssistantAction, AssistantActionDraft, ChatContext, ChatRequest, ChatResult},
     error::AppError,
+    oauth::{DeviceAuthorization, DeviceTokenPoll, KimiOAuthClient, OAuthTokens},
     secrets::MemorySecretStore,
     service::AppService,
 };
 use kempt_storage::SqliteRepository;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 pub struct AssistantFixture {
     pub _dir: tempfile::TempDir,
+    pub db_path: std::path::PathBuf,
     pub service: AppService<SqliteRepository>,
     pub secrets: Arc<MemorySecretStore>,
     pub provider: Arc<MockProviderCatalog>,
+    pub oauth: Arc<MockKimiOAuthClient>,
 }
 
 impl AssistantFixture {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let db = kempt_storage::Database::open(&dir.path().join("assistant.db")).unwrap();
+        let db_path = dir.path().join("assistant.db");
+        let db = kempt_storage::Database::open(&db_path).unwrap();
         db.migrate().unwrap();
         let secrets = Arc::new(MemorySecretStore::default());
         let provider = Arc::new(MockProviderCatalog::default());
+        provider.set_model_ids(&["MiniMax-Text-01"]);
+        let oauth = Arc::new(MockKimiOAuthClient::default());
         let service = AppService::with_assistant(
             SqliteRepository::new(db),
             secrets.clone(),
             provider.clone(),
-        );
+        )
+        .with_kimi_oauth_client(oauth.clone());
         Self {
             _dir: dir,
+            db_path,
             service,
             secrets,
             provider,
+            oauth,
         }
     }
 
     pub async fn insert_action(&self, action: &str) -> AssistantAction {
         self.service
-            .save_model(sample_model(), Some("secret-value".into()))
+            .save_model(sample_model(), Some("secret-value".into()), None)
             .await
             .unwrap();
         self.provider.push_chat(ChatResult {
@@ -76,14 +88,49 @@ pub fn sample_model() -> AssistantModelDraft {
     }
 }
 
+pub fn kimi_draft(auth_method: AuthMethod, base_url: &str, model: &str) -> AssistantModelDraft {
+    AssistantModelDraft {
+        id: None,
+        provider: Provider::Kimi,
+        name: "Kimi".into(),
+        base_url: base_url.into(),
+        model: model.into(),
+        auth_method,
+    }
+}
+
+pub fn sample_tokens(access: &str, refresh: &str, expires_in: i64) -> OAuthTokens {
+    OAuthTokens {
+        access_token: access.to_string(),
+        refresh_token: Some(refresh.to_string()),
+        expires_in,
+        token_type: "Bearer".to_string(),
+    }
+}
+
 #[derive(Default)]
 pub struct MockProviderCatalog {
     chats: Mutex<Vec<ChatResult>>,
+    model_ids: Mutex<Vec<String>>,
+    fail_models: Mutex<bool>,
+    calls: Mutex<Vec<(String, Option<String>)>>,
 }
 
 impl MockProviderCatalog {
     pub fn push_chat(&self, result: ChatResult) {
         self.chats.lock().unwrap().push(result);
+    }
+
+    pub fn set_model_ids(&self, ids: &[&str]) {
+        *self.model_ids.lock().unwrap() = ids.iter().map(|id| id.to_string()).collect();
+    }
+
+    pub fn set_fail_models(&self, fail: bool) {
+        *self.fail_models.lock().unwrap() = fail;
+    }
+
+    pub fn model_calls(&self) -> Vec<(String, Option<String>)> {
+        self.calls.lock().unwrap().clone()
     }
 }
 
@@ -91,15 +138,27 @@ impl MockProviderCatalog {
 impl ProviderCatalog for MockProviderCatalog {
     async fn available_models(
         &self,
-        _config: &AssistantModel,
-        _api_key: Option<&str>,
+        config: &AssistantModel,
+        api_key: Option<&str>,
     ) -> Result<AvailableModelsResult, AppError> {
-        Ok(AvailableModelsResult {
-            models: vec![AvailableModel {
-                id: "MiniMax-Text-01".into(),
+        self.calls
+            .lock()
+            .unwrap()
+            .push((config.base_url.clone(), api_key.map(str::to_string)));
+        if *self.fail_models.lock().unwrap() {
+            return Err(AppError::Network("Mock models failure".into()));
+        }
+        let ids = self.model_ids.lock().unwrap();
+        let models: Vec<AvailableModel> = ids
+            .iter()
+            .map(|id| AvailableModel {
+                id: id.clone(),
                 display_name: None,
-            }],
-            default_model_id: Some("MiniMax-Text-01".into()),
+            })
+            .collect();
+        Ok(AvailableModelsResult {
+            default_model_id: models.first().map(|m| m.id.clone()),
+            models,
             fallback: false,
         })
     }
@@ -107,13 +166,90 @@ impl ProviderCatalog for MockProviderCatalog {
     async fn chat(
         &self,
         _config: &AssistantModel,
-        _api_key: Option<&str>,
+        api_key: Option<&str>,
         _context: ChatContext,
     ) -> Result<ChatResult, AppError> {
+        if api_key.map(str::is_empty).unwrap_or(true) {
+            return Err(AppError::SecretStore("Mock provider credential is required".into()));
+        }
         self.chats
             .lock()
             .unwrap()
             .pop()
             .ok_or_else(|| AppError::Network("Mock provider failure".into()))
+    }
+}
+
+#[derive(Default)]
+pub struct MockKimiOAuthClient {
+    polls: Mutex<VecDeque<Result<DeviceTokenPoll, AppError>>>,
+    refreshes: Mutex<VecDeque<Result<OAuthTokens, AppError>>>,
+    refresh_calls: Mutex<Vec<String>>,
+}
+
+impl MockKimiOAuthClient {
+    pub fn push_poll(&self, outcome: DeviceTokenPoll) {
+        self.polls.lock().unwrap().push_back(Ok(outcome));
+    }
+
+    pub fn push_refresh(&self, tokens: OAuthTokens) {
+        self.refreshes.lock().unwrap().push_back(Ok(tokens));
+    }
+
+    pub fn push_refresh_error(&self, error: AppError) {
+        self.refreshes.lock().unwrap().push_back(Err(error));
+    }
+
+    pub fn refresh_count(&self) -> usize {
+        self.refresh_calls.lock().unwrap().len()
+    }
+}
+
+#[async_trait::async_trait]
+impl KimiOAuthClient for MockKimiOAuthClient {
+    async fn request_device_authorization(
+        &self,
+        _oauth_host: &str,
+        _client_id: &str,
+    ) -> Result<DeviceAuthorization, AppError> {
+        Ok(DeviceAuthorization {
+            device_code: "device-secret-001".into(),
+            user_code: "KIMI-1234".into(),
+            verification_uri: "https://www.kimi.com/code/authorize_device".into(),
+            verification_uri_complete: "https://www.kimi.com/code/authorize_device?code=KIMI-1234"
+                .into(),
+            expires_in: 300,
+            interval: 5,
+        })
+    }
+
+    async fn poll_device_token(
+        &self,
+        _oauth_host: &str,
+        _client_id: &str,
+        _device_code: &str,
+    ) -> Result<DeviceTokenPoll, AppError> {
+        self.polls
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err(AppError::Network("Unexpected extra poll".into())))
+    }
+
+    async fn refresh_token(
+        &self,
+        _oauth_host: &str,
+        _client_id: &str,
+        refresh_token: &str,
+    ) -> Result<OAuthTokens, AppError> {
+        self.refresh_calls
+            .lock()
+            .unwrap()
+            .push(refresh_token.to_string());
+        self.refreshes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err(AppError::Network("Unexpected refresh call".into())))
     }
 }

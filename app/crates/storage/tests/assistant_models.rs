@@ -8,7 +8,7 @@ async fn model_listing_never_contains_api_key() {
     let fixture = AssistantFixture::new();
     fixture
         .service
-        .save_model(sample_model(), Some("secret-value".into()))
+        .save_model(sample_model(), Some("secret-value".into()), None)
         .await
         .unwrap();
     let json = serde_json::to_string(&fixture.service.list_models().unwrap()).unwrap();
@@ -29,14 +29,14 @@ async fn default_model_switch_and_delete_are_consistent() {
     let fixture = AssistantFixture::new();
     let first = fixture
         .service
-        .save_model(sample_model(), Some("first-secret".into()))
+        .save_model(sample_model(), Some("first-secret".into()), None)
         .await
         .unwrap();
     let mut second_draft = sample_model();
     second_draft.name = "Second".into();
     let second = fixture
         .service
-        .save_model(second_draft, Some("second-secret".into()))
+        .save_model(second_draft, Some("second-secret".into()), None)
         .await
         .unwrap();
     assert_eq!(second.len(), 2);

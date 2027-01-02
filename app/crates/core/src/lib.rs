@@ -7,6 +7,7 @@ pub mod diary;
 pub mod dispatch;
 pub mod error;
 pub mod model;
+pub mod oauth;
 pub mod repository;
 pub mod secrets;
 pub mod service;

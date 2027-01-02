@@ -3,12 +3,15 @@ use crate::{
     model::{Status, Task, WorkLog},
     repository::{AppUser, CreateUserResult, TaskRepository},
 };
+use crate::oauth::{KimiOAuthClient, PendingOAuthSession};
 use std::sync::Arc;
 
 pub struct AppService<R> {
     pub(crate) repository: Arc<R>,
     pub(crate) secrets: Option<Arc<dyn crate::secrets::SecretStore>>,
     pub(crate) catalog: Option<Arc<dyn crate::assistant::ProviderCatalog>>,
+    pub(crate) oauth_client: Arc<dyn KimiOAuthClient>,
+    pub(crate) oauth_sessions: std::sync::Mutex<std::collections::HashMap<String, PendingOAuthSession>>,
 }
 
 impl<R: TaskRepository> AppService<R> {
@@ -17,6 +20,8 @@ impl<R: TaskRepository> AppService<R> {
             repository: Arc::new(repository),
             secrets: None,
             catalog: None,
+            oauth_client: Arc::new(crate::oauth::ReqwestKimiOAuthClient::new()),
+            oauth_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -29,7 +34,17 @@ impl<R: TaskRepository> AppService<R> {
             repository: Arc::new(repository),
             secrets: Some(secrets),
             catalog: Some(catalog),
+            oauth_client: Arc::new(crate::oauth::ReqwestKimiOAuthClient::new()),
+            oauth_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    pub fn with_kimi_oauth_client(
+        mut self,
+        client: Arc<dyn crate::oauth::KimiOAuthClient>,
+    ) -> Self {
+        self.oauth_client = client;
+        self
     }
 
     pub fn list_users(&self) -> Result<Vec<AppUser>, AppError> {
